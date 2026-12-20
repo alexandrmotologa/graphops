@@ -1,17 +1,64 @@
-# graphops
+<p align="center">
+  <img src="docs/images/logo.png?raw=true" alt="graphops Logo" width="130" style="border-radius: 24px;" />
+</p>
 
-Stateful multi-agent support and escalation runtime built with LangGraph (Python 3.12), FastAPI, PostgreSQL checkpointing, hybrid `pgvector` and `tsvector` RAG, `interrupt()` human-in-the-loop approval gates, and time-travel thread forking.
+<h1 align="center">graphops</h1>
+
+<p align="center">
+  <a href="https://graphops-psi.vercel.app"><img src="https://img.shields.io/badge/Live_Demo-Vercel-06B6D4?style=flat-square&logo=vercel" alt="Live Demo" /></a>
+  <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12" />
+  <img src="https://img.shields.io/badge/LangGraph-StateGraph-10B981?style=flat-square" alt="LangGraph" />
+  <img src="https://img.shields.io/badge/FastAPI-SSE-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
+  <img src="https://img.shields.io/badge/PostgreSQL-pgvector-336791?style=flat-square&logo=postgresql&logoColor=white" alt="PostgreSQL pgvector" />
+  <img src="https://img.shields.io/badge/License-MIT-94A3B8?style=flat-square" alt="MIT License" />
+</p>
+
+<p align="center">
+  Stateful multi-agent support and escalation runtime built with LangGraph (Python 3.12), FastAPI, PostgreSQL checkpointing, hybrid <code>pgvector</code> and <code>tsvector</code> RAG, <code>interrupt()</code> human-in-the-loop approval gates, and time-travel thread forking.
+</p>
+
+<p align="center">
+  <img src="docs/images/graphops_demo.gif?raw=true" alt="graphops live workflow demo" width="900" />
+</p>
+
+## Live demo and screenshots
+
+Live production console: https://graphops-psi.vercel.app
+
+### Live LangGraph DAG Studio (paused at `interrupt()` gate)
+
+<p align="center">
+  <img src="docs/images/graphops_studio_interrupted.png?raw=true" alt="LangGraph DAG paused at interrupt() HITL gate" width="900" />
+</p>
+
+### Completed resolution after reviewer approval
+
+<p align="center">
+  <img src="docs/images/graphops_studio_completed.png?raw=true" alt="LangGraph DAG completed after approval resume" width="900" />
+</p>
+
+### Checkpoint history and time-travel thread forking
+
+<p align="center">
+  <img src="docs/images/graphops_checkpoints_fork.png?raw=true" alt="Checkpoint history, state deltas, and parent vs fork comparison" width="900" />
+</p>
+
+### Hybrid `pgvector` + `tsvector` policy RAG and order ledger
+
+<p align="center">
+  <img src="docs/images/graphops_policies_rag.png?raw=true" alt="Hybrid policy RAG tester and seeded order ledger" width="900" />
+</p>
 
 ## What it does
 
 - Runs a real LangGraph `StateGraph` supervisor workflow (`supervisor`, `triage`, `policy_rag`, `tool_lookup`, `action_guard`, `hitl_pause`, `execute`, `reject_case`, `respond`, and loop guard `escalation_fallback`).
-- Persists typed LangGraph checkpoints and pending writes through a custom `BaseCheckpointSaver` supporting both PostgreSQL (`SupabasePostgresSaver` via PostgREST RPCs and RLS) and local SQLite WAL (`SqliteWalSaver`).
+- Persists typed LangGraph checkpoints and pending writes through a custom `BaseCheckpointSaver` supporting both PostgreSQL (`SupabaseStore` via PostgREST RPCs and RLS) and local SQLite WAL (`SqliteWalStore`).
 - Retrieves policy clauses using hybrid Reciprocal Rank Fusion (`k = 60`) over `vector(384)` HNSW cosine similarity and PostgreSQL `tsvector` GIN full-text search.
-- Pauses high-liability requests with `langgraph.types.interrupt()` when integer-cent thresholds, delivery windows, prior refund counts, VIP exceptions, or grounding thresholds trigger.
-- Resumes paused threads via `Command(resume=...)` with `approved`, `rejected`, or `modified` decisions and reviewer audit fields.
-- Forks execution from any past checkpoint into a new immutable thread lineage with whitelisted state overrides and consecutive state delta diffs.
+- Pauses high-liability requests with `langgraph.types.interrupt()` when integer-cent limits, policy windows, prior refund counts, overpayment checks, negative monetary inputs, VIP/Enterprise rules, or grounding floors trigger.
+- Resumes paused threads via `Command(resume=...)` with `approved`, `rejected`, or `modified` decisions and reviewer audit fields, transitioning atomically through `running` and firing outbound escalation webhooks once at pause time only.
+- Forks execution from any past checkpoint into a new immutable thread lineage with whitelisted state overrides (`user_message`, `order_id`, `requested_amount_cents`, `customer_tier_override`, `policy_override_note`), re-fetching order snapshots when `order_id` changes and showing parent vs fork outcomes side by side.
 - Streams live node transitions, retrieved citations, tool lookups, interrupts, and final responses over Server-Sent Events (SSE).
-- Works with optional Gemini or OpenAI credentials and includes a full deterministic router and response compiler when API keys are omitted or rate limited.
+- Works with optional Gemini or OpenAI credentials and includes a deterministic router and response compiler when API keys are omitted or rate limited.
 
 ## Ecosystem positioning
 
@@ -25,23 +72,23 @@ Each repository in this ecosystem owns a distinct layer with zero functional ove
 | [agentloop](https://github.com/alexandrmotologa/agentloop) | Self-healing workflow engine with DLQ state freezing and reflection repair | Custom DLQ runner; does not use Python LangGraph `StateGraph` or `BaseCheckpointSaver` |
 | [teleops](https://github.com/alexandrmotologa/teleops) | Telegram `aiogram 3` customer operations bot with policy FSM | Telegram transport bot; does not provide a DAG studio, SSE trace stream, or time-travel forking |
 | [tenantrag](https://github.com/alexandrmotologa/tenantrag) | Multi-tenant RLS RAG gateway comparing pre-filtered vs post-filtered search | Retrieval access-control gateway; does not orchestrate multi-agent state machines |
-| [temporag](https://github.com/alexandrmotologa/temporag) | Bi-temporal versioned RAG with PostgreSQL `daterange` GiST and decay scoring | Time-versioned document retrieval; does not manage stateful agent execution threads |
+| [temporag](https://github.com/alexandrmotologa/temporag) | Bi-temporal versioned RAG with PostgreSQL `daterange` GiST and decay scoring | Time-versioned document retrieval; does not manage stateful execution threads |
 | [flowbench](https://github.com/alexandrmotologa/flowbench) | GenAI workflow model-mix Pareto optimizer and config compiler | Offline cost/quality optimizer; does not execute live support threads |
 | [runforge](https://github.com/alexandrmotologa/runforge) | Go durable execution engine and trajectory-to-workflow compiler | Go workflow runtime; does not run Python LangGraph or hybrid `pgvector` policy RAG |
-| [a2amesh](https://github.com/alexandrmotologa/a2amesh) | Agent2Agent protocol federation gateway and JWS AgentCard registry | Cross-agent transport gateway; does not manage internal thread checkpoints |
+| [a2amesh](https://github.com/alexandrmotologa/a2amesh) | Agent2Agent protocol federation gateway and JWS AgentCard registry | Cross-agent transport gateway; does not manage internal checkpoint history |
 
 ## Stack
 
 - Backend: Python 3.12, FastAPI, Pydantic v2, LangGraph (`langgraph`, `langgraph-checkpoint`), `httpx`, `python-dotenv`
 - Persistence: PostgreSQL (`pgvector` HNSW + `tsvector` GIN + RLS) via Supabase PostgREST RPCs, with automatic local SQLite WAL parity
-- Frontend: Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS
+- Frontend: Next.js 15.5 (App Router), React 19, TypeScript, Tailwind CSS
 - Deployment: Vercel hybrid layout (Next.js frontend + Python ASGI entrypoint at `api/index.py`)
 
 ## Routes
 
-- `/` : Live LangGraph DAG Studio, scenario composer, SSE trace timeline, hybrid RAG citations, and HITL interrupt gate.
-- `/checkpoints` : Thread checkpoint history, step-by-step state delta viewer, and time-travel thread forking form.
-- `/policies` : Policy knowledge base CRUD, live hybrid RRF search tester, seeded order ledger, and JSON/CSV/print audit export.
+- `/` : Live LangGraph DAG Studio, scenario composer, node inspector, SSE trace timeline, hybrid RAG citations, and HITL interrupt gate.
+- `/checkpoints` : Thread checkpoint history, step-by-step state delta viewer, parent vs fork comparison, CSV/JSON audit export, and time-travel thread forking form.
+- `/policies` : Policy knowledge base CRUD, live hybrid RRF search tester, seeded order ledger, and printable compliance view.
 
 ## Local setup
 
@@ -79,6 +126,13 @@ npx tsc --noEmit
 npm run lint
 npm run build
 ```
+
+## Security controls
+
+- Strict input and workspace ID validation (`^[a-zA-Z0-9_-]{4,64}$`), integer-cent financial math, and overpayment detection.
+- Anti-SSRF outbound escalation webhook (HTTPS only, no embedded URL credentials, DNS private/loopback/link-local/metadata IP blocklist, redirects disabled, HMAC-SHA256 `X-GraphOps-Signature-256`).
+- CSV export formula-injection neutralization (`=`, `+`, `-`, `@`, `\t`, `\r`).
+- Atomic fail-closed Row-Level Security on PostgreSQL tables with `SECURITY INVOKER` RPCs and burst/daily IP rate limiting on optional LLM synthesis.
 
 ## Documentation
 

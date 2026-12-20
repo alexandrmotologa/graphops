@@ -4,7 +4,6 @@ import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   Activity,
-  ArrowRight,
   CheckCircle2,
   GitBranch,
   Loader2,
@@ -636,10 +635,9 @@ export default function StudioPage() {
                 </h2>
                 <Link
                   href="/checkpoints"
-                  className="nowrap-control inline-flex items-center gap-1 text-xs font-medium text-[#67e8f9] hover:text-[#a5f3fc]"
+                  className="nowrap-control text-xs font-medium text-[#67e8f9] hover:text-[#a5f3fc]"
                 >
-                  <span>View all</span>
-                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                  All threads
                 </Link>
               </div>
               <div className="space-y-1.5">

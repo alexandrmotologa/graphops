@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <clipPath id="squircle-clip">
+      <rect x="24" y="24" width="976" height="976" rx="220" />
+    </clipPath>
+    <linearGradient id="cyan-optic" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00f5ff" />
+      <stop offset="100%" stop-color="#0284c7" />
+    </linearGradient>
+    <linearGradient id="amber-crest" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fbbf24" />
+      <stop offset="100%" stop-color="#ea580c" />
+    </linearGradient>
+    <linearGradient id="slate-dark" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1e293b" />
+      <stop offset="100%" stop-color="#0b0f19" />
+    </linearGradient>
+    <filter id="subtle-shadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#000000" flood-opacity="0.14" />
+    </filter>
+  </defs>
+
+  <!-- White Squircle Container -->
+  <rect x="24" y="24" width="976" height="976" rx="220" fill="#ffffff" stroke="#e2e8f0" stroke-width="6" />
+
+  <g clip-path="url(#squircle-clip)">
+    <g transform="translate(512, 512)" filter="url(#subtle-shadow)">
+
+      <!-- Hexagonal Architectural Frame -->
+      <polygon
+        points="0,-390 338,-195 338,195 0,390 -338,195 -338,-195"
+        fill="none" stroke="#0f172a" stroke-width="40" stroke-linejoin="round"
+      />
+      <polygon
+        points="0,-352 305,-176 305,176 0,352 -305,176 -305,-176"
+        fill="none" stroke="#00f5ff" stroke-width="4" opacity="0.45" stroke-dasharray="16, 12"
+      />
+
+      <!-- Watertight Solid Base Silhouette of the Sentinel Owl (82% hex width) -->
+      <path d="
+        M -222,-236
+        L -122,-220
+        L -68,-178
+        L 0,-204
+        L 68,-178
+        L 122,-220
+        L 222,-236
+        L 198,-72
+        L 268,68
+        L 216,214
+        L 92,272
+        L 0,296
+        L -92,272
+        L -216,214
+        L -268,68
+        L -198,-72
+        Z
+      " fill="#0b0f19" />
+
+      <!-- Symmetrical Origami Ear Tufts (Unmistakable Great Horned Owl silhouette) -->
+      <polygon points="-222,-236 -122,-220 -104,-142 -198,-72" fill="#1e293b" />
+      <polygon points="222,-236 122,-220 104,-142 198,-72" fill="#334155" />
+      <polygon points="-122,-220 -68,-178 -104,-142" fill="#475569" />
+      <polygon points="122,-220 68,-178 104,-142" fill="#1e293b" />
+
+      <!-- Crown & Forehead Facets -->
+      <polygon points="0,-206 -68,-178 0,-84" fill="#334155" />
+      <polygon points="0,-206 68,-178 0,-84" fill="#1e293b" />
+      <polygon points="-68,-178 -104,-142 -42,-92 0,-84" fill="#1e293b" />
+      <polygon points="68,-178 104,-142 42,-92 0,-84" fill="#475569" />
+
+      <!-- Facial Discs (Left / Right Symmetry) -->
+      <polygon points="-198,-72 -104,-142 -42,-92 -52,-4 -168,26 -210,-16" fill="#1e293b" />
+      <polygon points="198,-72 104,-142 42,-92 52,-4 168,26 210,-16" fill="#334155" />
+      <polygon points="-168,26 -52,-4 -24,62 -118,86" fill="#0f172a" />
+      <polygon points="168,26 52,-4 24,62 118,86" fill="#1e293b" />
+
+      <!-- Brow Ridges -->
+      <polygon points="-182,-112 -96,-126 -38,-74 -58,-52 -162,-74" fill="#475569" />
+      <polygon points="182,-112 96,-126 38,-74 58,-52 162,-74" fill="#64748b" />
+
+      <!-- Geometric Almond Eye Sockets & Cyan Optics (Predatory Cant) -->
+      <polygon points="-166,-44 -116,-62 -60,-38 -78,-12 -140,-10" fill="#020617" />
+      <polygon points="-150,-40 -116,-54 -72,-35 -86,-18 -134,-18" fill="url(#cyan-optic)" />
+      <polygon points="-118,-50 -106,-50 -104,-18 -116,-18" fill="#0b0f19" />
+      <polygon points="-136,-41 -125,-45 -124,-34" fill="#e0f2fe" opacity="0.92" />
+
+      <polygon points="166,-44 116,-62 60,-38 78,-12 140,-10" fill="#020617" />
+      <polygon points="150,-40 116,-54 72,-35 86,-18 134,-18" fill="url(#cyan-optic)" />
+      <polygon points="118,-50 106,-50 104,-18 116,-18" fill="#0b0f19" />
+      <polygon points="94,-41 105,-45 104,-34" fill="#e0f2fe" opacity="0.92" />
+
+      <!-- Sculpted Hooked Raptor Beak (Amber Gold Contrast) -->
+      <polygon points="0,-84 -42,-92 -34,-26 0,24" fill="#334155" />
+      <polygon points="0,-84 42,-92 34,-26 0,24" fill="#1e293b" />
+      <polygon points="0,-24 -26,-10 0,58" fill="#fbbf24" />
+      <polygon points="0,-24 26,-10 0,58" fill="url(#amber-crest)" />
+
+      <!-- Folded Wing Shoulders & Flight Facets (DAG Vector Structure) -->
+      <polygon points="-198,-72 -268,68 -182,118 -168,26" fill="#334155" />
+      <polygon points="198,-72 268,68 182,118 168,26" fill="#1e293b" />
+      <polygon points="-268,68 -216,214 -128,168 -182,118" fill="#1e293b" />
+      <polygon points="268,68 216,214 128,168 182,118" fill="#0f172a" />
+      <polygon points="-168,26 -118,86 -128,168 -182,118" fill="#475569" />
+      <polygon points="168,26 118,86 128,168 182,118" fill="#334155" />
+
+      <!-- Chest Armor Chevron Plates -->
+      <polygon points="-118,86 0,58 118,86 78,154 0,192 -78,154" fill="#1e293b" />
+      <polygon points="0,58 118,86 78,154 0,192" fill="#334155" />
+      <polygon points="-78,154 0,192 78,154 92,272 0,296 -92,272" fill="#0f172a" />
+      <polygon points="0,192 78,154 92,272 0,296" fill="#1e293b" />
+      <polygon points="-216,214 -128,168 -78,154 -92,272" fill="#334155" />
+      <polygon points="216,214 128,168 78,154 92,272" fill="#1e293b" />
+
+      <!-- Subtle Minimalist DAG Node Core on Sternum (3 Diamond Nodes) -->
+      <polygon points="0,118 22,140 0,162 -22,140" fill="url(#cyan-optic)" />
+      <polygon points="-58,196 -42,212 -58,228 -74,212" fill="#00f5ff" opacity="0.8" />
+      <polygon points="58,196 74,212 58,228 42,212" fill="#fbbf24" opacity="0.9" />
+      <polygon points="0,162 4,162 4,214 -4,214" fill="#00f5ff" opacity="0.35" />
+      <polygon points="0,162 -58,212 -52,216 4,166" fill="#00f5ff" opacity="0.45" />
+      <polygon points="0,162 58,212 52,216 -4,166" fill="#fbbf24" opacity="0.45" />
+      <polygon points="0,234 16,250 0,266 -16,250" fill="#10b981" opacity="0.9" />
+
+    </g>
+  </g>
+</svg>
