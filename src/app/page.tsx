@@ -1,0 +1,771 @@
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import {
+  Activity,
+  ArrowRight,
+  CheckCircle2,
+  GitBranch,
+  Loader2,
+  Play,
+  RotateCcw,
+  ShieldAlert,
+  Wrench,
+} from "lucide-react";
+import { DagCanvas, type NodeRuntimeStatus } from "@/components/DagCanvas";
+import { InterruptPanel } from "@/components/InterruptPanel";
+import {
+  fetchScenarios,
+  fetchThreadDetail,
+  fetchThreads,
+  streamResumeThread,
+  streamStartThread,
+} from "@/lib/api";
+import { formatCents, humanizeLabel, shortId } from "@/lib/format";
+import type {
+  CheckpointView,
+  HitlDecision,
+  InterruptPayload,
+  PolicyCitation,
+  ScenarioPreset,
+  ThreadSummary,
+  ToolCallRecord,
+} from "@/lib/types";
+
+interface TimelineEntry {
+  id: string;
+  node: string;
+  event: string;
+  summary: string;
+  durationMs?: number;
+  tone: "cyan" | "emerald" | "amber" | "rose" | "slate";
+}
+
+function statusBadgeClass(status: string | undefined): string {
+  switch (status) {
+    case "completed":
+    case "auto_approved":
+    case "approved":
+      return "border-[#10b981]/40 bg-[#10b981]/10 text-[#6ee7b7]";
+    case "interrupted":
+      return "border-[#f59e0b]/50 bg-[#f59e0b]/15 text-[#fcd34d]";
+    case "rejected":
+    case "failed":
+      return "border-[#f43f5e]/50 bg-[#f43f5e]/15 text-[#fda4af]";
+    default:
+      return "border-[#06b6d4]/40 bg-[#06b6d4]/10 text-[#67e8f9]";
+  }
+}
+
+export default function StudioPage() {
+  const [scenarios, setScenarios] = useState<ScenarioPreset[]>([]);
+  const [recentThreads, setRecentThreads] = useState<ThreadSummary[]>([]);
+  const [selectedScenario, setSelectedScenario] = useState<string>("high_value_damaged");
+  const [promptText, setPromptText] = useState<string>(
+    "Order #ORD-8841 arrived damaged on day 9, issue a $180 refund and confirm VIP retention credit eligibility."
+  );
+  const [orderIdInput, setOrderIdInput] = useState<string>("ORD-8841");
+  const [amountInput, setAmountInput] = useState<string>("180.00");
+
+  const [activeThread, setActiveThread] = useState<ThreadSummary | null>(null);
+  const [checkpoints, setCheckpoints] = useState<CheckpointView[]>([]);
+  const [pendingInterrupt, setPendingInterrupt] = useState<InterruptPayload | null>(null);
+  const [clauses, setClauses] = useState<PolicyCitation[]>([]);
+  const [observations, setObservations] = useState<ToolCallRecord[]>([]);
+  const [timeline, setTimeline] = useState<TimelineEntry[]>([]);
+  const [nodeStatuses, setNodeStatuses] = useState<Record<string, NodeRuntimeStatus>>({});
+  const [nodeDurations, setNodeDurations] = useState<Record<string, number>>({});
+  const [selectedNode, setSelectedNode] = useState<string | null>(null);
+
+  const [running, setRunning] = useState(false);
+  const [resuming, setResuming] = useState(false);
+  const [notice, setNotice] = useState<{ kind: "error" | "ok"; text: string } | null>(null);
+
+  useEffect(() => {
+    fetchScenarios()
+      .then((list) => {
+        setScenarios(list);
+        if (list.length > 0) {
+          setSelectedScenario(list[0].key);
+          setPromptText(list[0].message);
+          setOrderIdInput(list[0].order_id ?? "");
+          setAmountInput(
+            list[0].requested_amount_cents
+              ? (list[0].requested_amount_cents / 100).toFixed(2)
+              : ""
+          );
+        }
+      })
+      .catch(() => {
+        setNotice({
+          kind: "error",
+          text: "Could not load scenarios. Confirm the Python FastAPI server is running.",
+        });
+      });
+
+    fetchThreads()
+      .then((list) => setRecentThreads(list.slice(0, 8)))
+      .catch(() => {});
+  }, []);
+
+  function hydrateFromDetail(
+    thread: ThreadSummary,
+    cps: CheckpointView[],
+    intr: InterruptPayload | null
+  ) {
+    setActiveThread(thread);
+    setCheckpoints(cps);
+    setPendingInterrupt(intr);
+
+    const nextStatuses: Record<string, NodeRuntimeStatus> = {};
+    const nextDurations: Record<string, number> = {};
+    const nextTimeline: TimelineEntry[] = [];
+    for (const cp of cps) {
+      if (cp.node_name === "__start__" || cp.node_name === "loop") continue;
+      const isRejected = cp.node_name === "reject_case";
+      nextStatuses[cp.node_name] = isRejected ? "rejected" : "completed";
+      if (cp.duration_ms > 0) nextDurations[cp.node_name] = cp.duration_ms;
+      nextTimeline.push({
+        id: cp.checkpoint_id,
+        node: cp.node_name,
+        event: cp.pending_interrupt ? "interrupt" : "node_complete",
+        summary: cp.pending_interrupt
+          ? cp.pending_interrupt.summary ?? "Paused awaiting manual approval"
+          : `Step ${cp.step_index} persisted`,
+        durationMs: cp.duration_ms,
+        tone: cp.pending_interrupt ? "amber" : isRejected ? "rose" : "emerald",
+      });
+    }
+    if (intr) nextStatuses["hitl_pause"] = "interrupted";
+    setNodeStatuses(nextStatuses);
+    setNodeDurations(nextDurations);
+    setTimeline(nextTimeline);
+
+    const latestState = cps.length > 0 ? cps[cps.length - 1].state : {};
+    setClauses(
+      Array.isArray(latestState.retrieved_clauses)
+        ? (latestState.retrieved_clauses as PolicyCitation[])
+        : []
+    );
+    setObservations(
+      Array.isArray(latestState.tool_observations)
+        ? (latestState.tool_observations as ToolCallRecord[])
+        : []
+    );
+  }
+
+  function applyScenario(preset: ScenarioPreset) {
+    setSelectedScenario(preset.key);
+    setPromptText(preset.message);
+    setOrderIdInput(preset.order_id ?? "");
+    setAmountInput(
+      preset.requested_amount_cents
+        ? (preset.requested_amount_cents / 100).toFixed(2)
+        : ""
+    );
+    setNotice(null);
+  }
+
+  function resetCanvas() {
+    setActiveThread(null);
+    setCheckpoints([]);
+    setPendingInterrupt(null);
+    setClauses([]);
+    setObservations([]);
+    setTimeline([]);
+    setNodeStatuses({});
+    setNodeDurations({});
+    setSelectedNode(null);
+    setNotice(null);
+  }
+
+  async function handleRun(e: React.FormEvent) {
+    e.preventDefault();
+    setNotice(null);
+    if (promptText.trim().length < 3) {
+      setNotice({ kind: "error", text: "Enter at least 3 characters in the ticket message." });
+      return;
+    }
+
+    let cents: number | null = null;
+    if (amountInput.trim() !== "") {
+      const parsed = Number(amountInput);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        setNotice({ kind: "error", text: "Requested amount must be a valid non-negative number." });
+        return;
+      }
+      cents = Math.round(parsed * 100);
+    }
+
+    resetCanvas();
+    setRunning(true);
+    setNodeStatuses({ supervisor: "active" });
+
+    try {
+      await streamStartThread(
+        {
+          message: promptText.trim(),
+          scenario_key: selectedScenario,
+          order_id: orderIdInput.trim() || null,
+          requested_amount_cents: cents,
+        },
+        (evt) => {
+          const d = evt.data;
+          if (evt.event === "node_complete") {
+            const node = String(d.node ?? "");
+            const nextNode = typeof d.next_node === "string" ? d.next_node : null;
+            const ms = typeof d.duration_ms === "number" ? d.duration_ms : undefined;
+            setNodeStatuses((prev) => ({
+              ...prev,
+              [node]: node === "reject_case" ? "rejected" : "completed",
+              ...(nextNode && nextNode !== "END" && nextNode !== "hitl_pause"
+                ? { [nextNode]: "active" }
+                : {}),
+            }));
+            if (ms) {
+              setNodeDurations((prev) => ({ ...prev, [node]: ms }));
+            }
+            setTimeline((prev) => [
+              ...prev,
+              {
+                id: `${node}-${prev.length}`,
+                node,
+                event: "node_complete",
+                summary:
+                  node === "action_guard" && Array.isArray(d.risk_reasons) && d.risk_reasons.length > 0
+                    ? `Triggered ${d.risk_reasons.length} policy gate(s), risk ${Number(d.risk_score ?? 0).toFixed(2)}`
+                    : node === "triage"
+                      ? `Intent: ${humanizeLabel(String(d.intent ?? ""))} | Order: ${String(d.order_id ?? "None")}`
+                      : `Step ${String(d.step_count ?? "")} completed`,
+                durationMs: ms,
+                tone: node === "reject_case" ? "rose" : "emerald",
+              },
+            ]);
+          } else if (evt.event === "rag_hits" && Array.isArray(d.clauses)) {
+            setClauses(d.clauses as PolicyCitation[]);
+          } else if (evt.event === "tool_result" && Array.isArray(d.observations)) {
+            setObservations(d.observations as ToolCallRecord[]);
+          } else if (evt.event === "interrupt") {
+            const intr = (d.interrupt as InterruptPayload) ?? {};
+            setPendingInterrupt(intr);
+            setNodeStatuses((prev) => ({ ...prev, hitl_pause: "interrupted" }));
+            setTimeline((prev) => [
+              ...prev,
+              {
+                id: `interrupt-${prev.length}`,
+                node: "hitl_pause",
+                event: "interrupt",
+                summary: intr.summary ?? "Paused for human approval",
+                durationMs: typeof d.duration_ms === "number" ? d.duration_ms : undefined,
+                tone: "amber",
+              },
+            ]);
+          } else if (evt.event === "final") {
+            const thread = d.thread as ThreadSummary;
+            const cps = (d.checkpoints as CheckpointView[]) ?? [];
+            const intr = (d.pending_interrupt as InterruptPayload | null) ?? null;
+            setActiveThread(thread);
+            setCheckpoints(cps);
+            setPendingInterrupt(intr);
+            if (thread.status === "interrupted") {
+              setNotice({
+                kind: "ok",
+                text: `Thread ${shortId(thread.thread_id, 7)} paused at interrupt(). Review and resume below.`,
+              });
+            } else {
+              setNotice({
+                kind: "ok",
+                text: `Thread ${shortId(thread.thread_id, 7)} completed with outcome ${humanizeLabel(thread.outcome)}.`,
+              });
+            }
+          } else if (evt.event === "error") {
+            setNotice({
+              kind: "error",
+              text: String(d.detail ?? "Graph execution encountered an error."),
+            });
+          }
+        }
+      );
+      fetchThreads()
+        .then((list) => setRecentThreads(list.slice(0, 8)))
+        .catch(() => {});
+    } catch (err) {
+      setNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed to execute LangGraph run.",
+      });
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  async function handleResumeDecision(payload: {
+    decision: HitlDecision;
+    reviewer_name: string;
+    reviewer_note: string;
+    modified_amount_cents?: number;
+  }) {
+    if (!activeThread) return;
+    setResuming(true);
+    setNotice(null);
+    const headCp = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1].checkpoint_id : null;
+
+    try {
+      await streamResumeThread(
+        activeThread.thread_id,
+        { ...payload, expected_checkpoint_id: headCp },
+        (evt) => {
+          const d = evt.data;
+          if (evt.event === "node_complete") {
+            const node = String(d.node ?? "");
+            const ms = typeof d.duration_ms === "number" ? d.duration_ms : undefined;
+            setNodeStatuses((prev) => ({
+              ...prev,
+              [node]: node === "reject_case" ? "rejected" : "completed",
+            }));
+            if (ms) {
+              setNodeDurations((prev) => ({ ...prev, [node]: ms }));
+            }
+            setTimeline((prev) => [
+              ...prev,
+              {
+                id: `resume-${node}-${prev.length}`,
+                node,
+                event: "node_complete",
+                summary:
+                  node === "hitl_pause"
+                    ? `Reviewer selected ${humanizeLabel(payload.decision)}`
+                    : `Step ${String(d.step_count ?? "")} completed`,
+                durationMs: ms,
+                tone: node === "reject_case" ? "rose" : "emerald",
+              },
+            ]);
+          } else if (evt.event === "tool_result" && Array.isArray(d.observations)) {
+            setObservations(d.observations as ToolCallRecord[]);
+          } else if (evt.event === "final") {
+            const thread = d.thread as ThreadSummary;
+            const cps = (d.checkpoints as CheckpointView[]) ?? [];
+            setActiveThread(thread);
+            setCheckpoints(cps);
+            setPendingInterrupt(null);
+            setNotice({
+              kind: "ok",
+              text: `Resumed thread completed (${humanizeLabel(thread.outcome)}).`,
+            });
+          } else if (evt.event === "error") {
+            setNotice({ kind: "error", text: String(d.detail ?? "Resume failed.") });
+          }
+        }
+      );
+      fetchThreads()
+        .then((list) => setRecentThreads(list.slice(0, 8)))
+        .catch(() => {});
+    } finally {
+      setResuming(false);
+    }
+  }
+
+  async function openExistingThread(threadId: string) {
+    setNotice(null);
+    try {
+      const detail = await fetchThreadDetail(threadId);
+      hydrateFromDetail(detail.thread, detail.checkpoints, detail.pending_interrupt);
+    } catch (err) {
+      setNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed to load thread.",
+      });
+    }
+  }
+
+  const selectedNodeCheckpoint = useMemo(() => {
+    if (!selectedNode) return null;
+    for (let i = checkpoints.length - 1; i >= 0; i -= 1) {
+      if (checkpoints[i].node_name === selectedNode) return checkpoints[i];
+    }
+    return null;
+  }, [checkpoints, selectedNode]);
+
+  const headCheckpointId =
+    checkpoints.length > 0 ? checkpoints[checkpoints.length - 1].checkpoint_id : null;
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-[#f8fafc] sm:text-3xl">
+            Live LangGraph DAG Studio
+          </h1>
+          <p className="mt-1 max-w-2xl text-sm text-[#94a3b8]">
+            Run support and escalation requests through a stateful LangGraph workflow with
+            PostgreSQL checkpoints, hybrid RRF policy retrieval, and human-in-the-loop pause gates.
+          </p>
+        </div>
+        {activeThread && (
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`nowrap-control inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium ${statusBadgeClass(
+                activeThread.status
+              )}`}
+            >
+              <Activity className="h-3.5 w-3.5" aria-hidden="true" />
+              {humanizeLabel(activeThread.status)}
+            </span>
+            <Link
+              href={`/checkpoints?thread=${encodeURIComponent(activeThread.thread_id)}`}
+              className="nowrap-control inline-flex items-center gap-1.5 rounded-md border border-[#334155] bg-[#111827] px-3 py-1.5 text-xs font-medium text-[#f8fafc] transition-colors hover:border-[#06b6d4] hover:text-[#67e8f9]"
+            >
+              <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Inspect &amp; Fork</span>
+            </Link>
+          </div>
+        )}
+      </div>
+
+      {notice && (
+        <div
+          role={notice.kind === "error" ? "alert" : "status"}
+          className={`flex items-center gap-2 rounded-md border px-3 py-2 text-sm ${
+            notice.kind === "error"
+              ? "border-[#f43f5e]/50 bg-[#2b121b]/70 text-[#fecdd3]"
+              : "border-[#10b981]/40 bg-[#0d2420]/80 text-[#a7f3d0]"
+          }`}
+        >
+          {notice.kind === "error" ? (
+            <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
+          ) : (
+            <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+          )}
+          <span>{notice.text}</span>
+        </div>
+      )}
+
+      {/* Center-anchored LangGraph DAG Topology */}
+      <DagCanvas
+        nodeStatuses={nodeStatuses}
+        nodeDurations={nodeDurations}
+        selectedNode={selectedNode}
+        onSelectNode={(id) => setSelectedNode((prev) => (prev === id ? null : id))}
+      />
+
+      {selectedNode && selectedNodeCheckpoint && (
+        <section className="surface-elevated rounded-lg p-3.5">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-display text-sm font-semibold text-[#f8fafc]">
+              Node Snapshot: {humanizeLabel(selectedNode)}
+            </h3>
+            <span className="nowrap-control font-mono-tech text-xs text-[#94a3b8]">
+              {shortId(selectedNodeCheckpoint.checkpoint_id, 10)}
+            </span>
+          </div>
+          <pre className="max-h-56 overflow-auto rounded-md border border-[#1e293b] bg-[#0b1120] p-3 font-mono-tech text-xs text-[#cbd5e1]">
+            {JSON.stringify(selectedNodeCheckpoint.state, null, 2)}
+          </pre>
+        </section>
+      )}
+
+      <div className="grid gap-5 lg:grid-cols-12">
+        {/* Left column: Scenario Composer & Recent Threads */}
+        <div className="space-y-4 lg:col-span-5">
+          <form onSubmit={handleRun} className="surface-panel rounded-lg p-4">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h2 className="font-display text-base font-semibold text-[#f8fafc]">
+                Ticket Composer
+              </h2>
+              <button
+                type="button"
+                onClick={resetCanvas}
+                className="nowrap-control inline-flex items-center gap-1 rounded border border-[#273549] bg-[#0b1120] px-2 py-1 text-xs text-[#94a3b8] transition-colors hover:text-[#f8fafc]"
+              >
+                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                <span>Clear</span>
+              </button>
+            </div>
+
+            {scenarios.length > 0 && (
+              <div className="mb-3">
+                <p className="mb-1.5 text-xs font-medium text-[#94a3b8]">
+                  Seeded scenarios
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {scenarios.map((preset) => {
+                    const active = selectedScenario === preset.key;
+                    return (
+                      <button
+                        key={preset.key}
+                        type="button"
+                        onClick={() => applyScenario(preset)}
+                        className={`nowrap-control rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                          active
+                            ? "border-[#06b6d4]/60 bg-[#06b6d4]/15 text-[#f8fafc]"
+                            : "border-[#273549] bg-[#0b1120] text-[#cbd5e1] hover:border-[#475569]"
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <label className="block text-xs text-[#cbd5e1]">
+              <span className="mb-1 block font-medium">Customer request</span>
+              <textarea
+                rows={3}
+                maxLength={1200}
+                value={promptText}
+                onChange={(e) => setPromptText(e.target.value)}
+                className="w-full resize-y rounded-md border border-[#334155] bg-[#0b1120] px-3 py-2 text-sm text-[#f8fafc] placeholder-[#64748b] focus:border-[#06b6d4] focus:outline-none"
+                placeholder="Describe the refund, dispute, or SLA credit request..."
+              />
+            </label>
+
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+              <label className="block text-xs text-[#cbd5e1]">
+                <span className="mb-1 block font-medium">Order ID override</span>
+                <input
+                  type="text"
+                  value={orderIdInput}
+                  onChange={(e) => setOrderIdInput(e.target.value)}
+                  placeholder="ORD-8841"
+                  maxLength={24}
+                  className="w-full rounded-md border border-[#334155] bg-[#0b1120] px-2.5 py-1.5 font-mono-tech text-sm text-[#f8fafc] placeholder-[#64748b] focus:border-[#06b6d4] focus:outline-none"
+                />
+              </label>
+
+              <label className="block text-xs text-[#cbd5e1]">
+                <span className="mb-1 block font-medium">Amount (USD)</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={amountInput}
+                  onChange={(e) => setAmountInput(e.target.value)}
+                  placeholder="Auto-extract"
+                  className="w-full rounded-md border border-[#334155] bg-[#0b1120] px-2.5 py-1.5 font-mono-tech text-sm text-[#f8fafc] placeholder-[#64748b] focus:border-[#06b6d4] focus:outline-none"
+                />
+              </label>
+            </div>
+
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-[#94a3b8]">
+                Auto-approval ceiling: <span className="font-mono-tech text-[#cbd5e1]">$50.00</span>
+              </span>
+              <button
+                type="submit"
+                disabled={running}
+                className="nowrap-control inline-flex items-center gap-1.5 rounded-md bg-[#06b6d4] px-4 py-2 text-sm font-semibold text-[#042f2e] transition-colors hover:bg-[#22d3ee] disabled:opacity-60"
+              >
+                {running ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Play className="h-4 w-4" aria-hidden="true" />
+                )}
+                <span>{running ? "Streaming Graph" : "Run Workflow"}</span>
+              </button>
+            </div>
+          </form>
+
+          {recentThreads.length > 0 && (
+            <section className="surface-panel rounded-lg p-4">
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <h2 className="font-display text-sm font-semibold text-[#f8fafc]">
+                  Recent Workspace Threads
+                </h2>
+                <Link
+                  href="/checkpoints"
+                  className="nowrap-control inline-flex items-center gap-1 text-xs font-medium text-[#67e8f9] hover:text-[#a5f3fc]"
+                >
+                  <span>View all</span>
+                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                </Link>
+              </div>
+              <div className="space-y-1.5">
+                {recentThreads.map((t) => (
+                  <button
+                    key={t.thread_id}
+                    type="button"
+                    onClick={() => openExistingThread(t.thread_id)}
+                    className={`flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-left transition-colors ${
+                      activeThread?.thread_id === t.thread_id
+                        ? "border-[#06b6d4]/50 bg-[#06b6d4]/10"
+                        : "border-[#1e293b] bg-[#0b1120] hover:border-[#334155]"
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-medium text-[#f8fafc]">
+                        {t.title}
+                      </p>
+                      <p className="font-mono-tech text-[11px] text-[#94a3b8]">
+                        {shortId(t.thread_id, 7)}
+                        {t.order_id ? ` | ${t.order_id}` : ""}
+                      </p>
+                    </div>
+                    <span
+                      className={`nowrap-control rounded border px-1.5 py-0.5 text-[10px] font-medium ${statusBadgeClass(
+                        t.status
+                      )}`}
+                    >
+                      {humanizeLabel(t.status)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+
+        {/* Right column: Interrupt Gate, SSE Timeline, Hybrid RAG, Tool Log, Final Summary */}
+        <div className="space-y-4 lg:col-span-7">
+          {pendingInterrupt && activeThread && (
+            <InterruptPanel
+              interrupt={pendingInterrupt}
+              checkpointId={headCheckpointId}
+              submitting={resuming}
+              onSubmitDecision={handleResumeDecision}
+            />
+          )}
+
+          {activeThread?.final_response && (
+            <section className="surface-panel rounded-lg p-4">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-display text-base font-semibold text-[#f8fafc]">
+                  Resolution Summary
+                </h2>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className={`nowrap-control rounded border px-2 py-0.5 text-xs font-medium ${statusBadgeClass(
+                      activeThread.outcome ?? activeThread.status
+                    )}`}
+                  >
+                    {humanizeLabel(activeThread.outcome ?? activeThread.status)}
+                  </span>
+                  <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 font-mono-tech text-[11px] text-[#94a3b8]">
+                    {humanizeLabel(activeThread.execution_mode)}
+                  </span>
+                </div>
+              </div>
+              <p className="text-sm leading-relaxed text-[#e2e8f0]">
+                {activeThread.final_response}
+              </p>
+            </section>
+          )}
+
+          <section className="surface-panel rounded-lg p-4">
+            <h2 className="mb-2.5 font-display text-base font-semibold text-[#f8fafc]">
+              Execution Timeline
+            </h2>
+            {timeline.length === 0 ? (
+              <p className="rounded-md border border-dashed border-[#273549] bg-[#0b1120] px-3 py-5 text-center text-xs text-[#94a3b8]">
+                Run a scenario or submit a custom request to stream LangGraph node transitions over SSE.
+              </p>
+            ) : (
+              <ol className="space-y-1.5">
+                {timeline.map((entry) => (
+                  <li
+                    key={entry.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#1e293b] bg-[#0b1120] px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <span
+                        className={`font-semibold ${
+                          entry.tone === "amber"
+                            ? "text-[#fcd34d]"
+                            : entry.tone === "rose"
+                              ? "text-[#fda4af]"
+                              : "text-[#6ee7b7]"
+                        }`}
+                      >
+                        {humanizeLabel(entry.node)}
+                      </span>
+                      <span className="ml-2 text-[#cbd5e1]">{entry.summary}</span>
+                    </div>
+                    {entry.durationMs !== undefined && entry.durationMs > 0 && (
+                      <span className="nowrap-control font-mono-tech text-[11px] text-[#94a3b8]">
+                        {entry.durationMs} ms
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ol>
+            )}
+          </section>
+
+          {clauses.length > 0 && (
+            <section className="surface-panel rounded-lg p-4">
+              <h2 className="mb-2.5 font-display text-base font-semibold text-[#f8fafc]">
+                Hybrid Policy RAG Citations (RRF k=60)
+              </h2>
+              <div className="space-y-2">
+                {clauses.map((c) => (
+                  <article
+                    key={c.policy_code}
+                    className="rounded-md border border-[#1e293b] bg-[#0b1120] p-3"
+                  >
+                    <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="nowrap-control rounded border border-[#06b6d4]/40 bg-[#06b6d4]/10 px-1.5 py-0.5 font-mono-tech text-[11px] font-semibold text-[#67e8f9]">
+                          {c.policy_code}
+                        </span>
+                        <h3 className="truncate text-xs font-semibold text-[#f8fafc]">
+                          {c.title}
+                        </h3>
+                      </div>
+                      <span className="nowrap-control font-mono-tech text-[11px] text-[#94a3b8]">
+                        RRF {c.rrf_score.toFixed(4)} | cos {c.cosine_score.toFixed(2)} | v#
+                        {c.vector_pos ?? "-"} f#{c.fts_pos ?? "-"}
+                      </span>
+                    </div>
+                    <p className="text-xs leading-relaxed text-[#cbd5e1]">{c.content}</p>
+                  </article>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {observations.length > 0 && (
+            <section className="surface-panel rounded-lg p-4">
+              <div className="mb-2.5 flex items-center gap-2">
+                <Wrench className="h-4 w-4 text-[#94a3b8]" aria-hidden="true" />
+                <h2 className="font-display text-base font-semibold text-[#f8fafc]">
+                  Tool Execution Log
+                </h2>
+              </div>
+              <div className="space-y-2">
+                {observations.map((obs, idx) => (
+                  <div
+                    key={`${obs.tool_name}-${idx}`}
+                    className="rounded-md border border-[#1e293b] bg-[#0b1120] p-2.5 text-xs"
+                  >
+                    <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono-tech font-semibold text-[#f8fafc]">
+                        {obs.tool_name}
+                      </span>
+                      <span className="nowrap-control font-mono-tech text-[11px] text-[#94a3b8]">
+                        {obs.status === "ok"
+                          ? "OK"
+                          : obs.status === "warning"
+                            ? "Flagged"
+                            : obs.status === "blocked"
+                              ? "Denied"
+                              : "Skipped"}
+                      </span>
+                    </div>
+                    <p className="text-[#cbd5e1]">{obs.output_summary}</p>
+                    {obs.data && typeof obs.data.amount_cents === "number" && (
+                      <p className="mt-1 font-mono-tech text-[11px] text-[#6ee7b7]">
+                        Recorded amount: {formatCents(obs.data.amount_cents)}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

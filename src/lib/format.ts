@@ -1,0 +1,76 @@
+export function formatCents(cents: number | null | undefined): string {
+  const safe = Number.isFinite(Number(cents)) ? Math.round(Number(cents)) : 0;
+  const sign = safe < 0 ? "-" : "";
+  const abs = Math.abs(safe);
+  const dollars = Math.floor(abs / 100);
+  const rem = abs % 100;
+  return `${sign}$${dollars.toLocaleString("en-US")}.${String(rem).padStart(2, "0")}`;
+}
+
+export function humanizeLabel(raw: string | null | undefined): string {
+  if (!raw) return "Pending";
+  const map: Record<string, string> = {
+    __start__: "Start",
+    supervisor: "Supervisor",
+    triage: "Triage",
+    policy_rag: "Policy RAG",
+    tool_lookup: "Order Lookup",
+    action_guard: "Action Guard",
+    hitl_pause: "HITL Gate",
+    execute: "Execute",
+    reject_case: "Reject",
+    escalation_fallback: "Loop Guard",
+    respond: "Respond",
+    auto_approved: "Auto Approved",
+    approved: "Approved",
+    rejected: "Rejected",
+    modified: "Modified Payout",
+    policy_info: "Policy Summary",
+    loop_guard_escalated: "Loop Guard Escalated",
+    interrupted: "Awaiting Approval",
+    completed: "Completed",
+    running: "Running",
+    failed: "Failed",
+    refund: "Refund",
+    billing_dispute: "Billing Dispute",
+    sla_credit: "SLA Credit",
+    general_policy: "General Policy",
+    escalation: "Escalation",
+    deterministic_fallback: "Deterministic Mode",
+    llm_gemini: "Gemini LLM",
+    llm_openai: "OpenAI LLM",
+    supabase_postgres: "PostgreSQL (pgvector)",
+    sqlite_wal: "SQLite WAL",
+    in_transit: "In Transit",
+    delivered: "Delivered",
+    delayed: "Delayed",
+    disputed: "Disputed",
+    refunded: "Refunded",
+    standard: "Standard",
+    plus: "Plus",
+    vip: "VIP",
+    enterprise: "Enterprise",
+  };
+  if (map[raw]) return map[raw];
+  return raw
+    .replaceAll("_", " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+export function shortId(id: string | null | undefined, keep = 8): string {
+  if (!id) return "none";
+  if (id.length <= keep + 4) return id;
+  return `${id.slice(0, keep)}...${id.slice(-4)}`;
+}
+
+export function formatRelativeTime(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return "";
+  return dt.toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}

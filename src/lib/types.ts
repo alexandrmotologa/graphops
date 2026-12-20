@@ -1,0 +1,144 @@
+export type IntentType =
+  | "refund"
+  | "billing_dispute"
+  | "sla_credit"
+  | "general_policy"
+  | "escalation";
+
+export type ThreadStatus = "running" | "interrupted" | "completed" | "failed";
+export type HitlDecision = "approved" | "rejected" | "modified";
+export type CustomerTier = "standard" | "plus" | "vip" | "enterprise";
+
+export interface PolicyCitation {
+  id: string;
+  policy_code: string;
+  title: string;
+  content: string;
+  category: string;
+  policy_window_days: number;
+  auto_limit_cents: number;
+  cosine_score: number;
+  fts_rank: number;
+  vector_pos: number | null;
+  fts_pos: number | null;
+  rrf_score: number;
+}
+
+export interface ToolCallRecord {
+  tool_name: string;
+  input_summary: string;
+  output_summary: string;
+  data: Record<string, unknown>;
+  idempotency_key?: string | null;
+  status: "ok" | "warning" | "blocked" | "skipped";
+}
+
+export interface OrderRecord {
+  order_id: string;
+  customer_name: string;
+  customer_tier: CustomerTier;
+  total_cents: number;
+  delivered_days_ago: number;
+  status: string;
+  prior_refunds_90d: number;
+  sku_summary: string;
+  region: string;
+  is_seeded: boolean;
+}
+
+export interface PolicyRecord {
+  id: string;
+  policy_code: string;
+  title: string;
+  content: string;
+  category: string;
+  policy_window_days: number;
+  auto_limit_cents: number;
+  is_seeded: boolean;
+  created_at?: string | null;
+}
+
+export interface ScenarioPreset {
+  key: string;
+  label: string;
+  badge: string;
+  order_id: string | null;
+  requested_amount_cents: number;
+  expected_path: string;
+  message: string;
+}
+
+export interface StateDelta {
+  field: string;
+  kind: "added" | "removed" | "changed";
+  before: unknown;
+  after: unknown;
+}
+
+export interface InterruptPayload {
+  thread_id?: string;
+  order_id?: string | null;
+  intent?: string;
+  requested_amount_cents?: number;
+  requested_amount_formatted?: string;
+  auto_limit_cents?: number;
+  risk_score?: number;
+  reasons?: string[];
+  summary?: string;
+  cited_policies?: string[];
+  order_snapshot?: OrderRecord | null;
+}
+
+export interface CheckpointView {
+  checkpoint_id: string;
+  parent_checkpoint_id: string | null;
+  node_name: string;
+  step_index: number;
+  state: Record<string, unknown>;
+  pending_interrupt: InterruptPayload | null;
+  duration_ms: number;
+  deltas: StateDelta[];
+  created_at?: string | null;
+}
+
+export interface ThreadSummary {
+  thread_id: string;
+  title: string;
+  scenario_key: string | null;
+  status: ThreadStatus;
+  outcome: string | null;
+  current_node: string;
+  step_count: number;
+  parent_thread_id: string | null;
+  parent_checkpoint_id: string | null;
+  fork_from_node: string | null;
+  initial_message: string;
+  order_id: string | null;
+  execution_mode: string;
+  final_response: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface ThreadDetailResponse {
+  thread: ThreadSummary;
+  checkpoints: CheckpointView[];
+  pending_interrupt: InterruptPayload | null;
+  latest_state?: Record<string, unknown>;
+}
+
+export interface HealthResponse {
+  status: string;
+  service: string;
+  storage_backend: string;
+  embedding_model: string;
+  llm_configured: boolean;
+  auto_approval_limit_cents: number;
+  max_graph_steps: number;
+  rrf_k: number;
+}
+
+export interface SseEvent {
+  event: string;
+  data: Record<string, unknown>;
+}
