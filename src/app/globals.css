@@ -35,6 +35,28 @@
     outline-offset: 2px;
   }
 
+  input,
+  textarea,
+  select {
+    border-color: #64748b !important;
+  }
+
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    border-color: var(--accent-cyan) !important;
+  }
+
+  .dag-node:focus-visible {
+    outline: 2px solid var(--accent-cyan);
+    outline-offset: 2px;
+  }
+
+  .dag-node:focus-visible rect {
+    stroke: var(--accent-cyan);
+    stroke-width: 2.5;
+  }
+
   button,
   a,
   [role="button"],

@@ -1,7 +1,5 @@
 "use client";
 
-import { humanizeLabel } from "@/lib/format";
-
 export type NodeRuntimeStatus =
   | "idle"
   | "active"
@@ -253,12 +251,13 @@ export function DagCanvas({
             const style = STATUS_STYLE[status];
             const isSelected = selectedNode === node.id;
             const ms = nodeDurations[node.id];
+            const visibleSub = ms ? `${ms} ms` : node.sublabel;
             return (
               <g
                 key={node.id}
                 role="button"
                 tabIndex={0}
-                aria-label={`${humanizeLabel(node.id)} node, status ${style.badge}`}
+                aria-label={`${node.label} ${visibleSub}, status ${style.badge}`}
                 onClick={() => onSelectNode(node.id)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
@@ -266,7 +265,7 @@ export function DagCanvas({
                     onSelectNode(node.id);
                   }
                 }}
-                className="cursor-pointer focus:outline-none"
+                className="dag-node cursor-pointer"
               >
                 <rect
                   x={node.x}
