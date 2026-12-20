@@ -41,6 +41,8 @@ from graphops.tools import (
     evaluate_policy_guard,
     extract_amount_cents,
     extract_order_id,
+    has_negative_amount,
+    resolve_effective_policy_bounds,
 )
 from graphops.webhook import send_escalation_webhook
 
@@ -103,7 +105,6 @@ class GraphOpsEngine:
         self.store = store
         self.settings = settings
         self.checkpointer = GraphOpsCheckpointSaver(store)
-        self._current_client_ip = "127.0.0.1"
         self.graph = self._compile_graph()
 
     def _compile_graph(self):
@@ -233,20 +234,17 @@ class GraphOpsEngine:
                 order.customer_tier if order else None
             )
 
+            # Apply strictest relevant policy window and auto-approval limit across retrieved clauses
             clauses = state.get("retrieved_clauses") or []
             top_cosine = float(clauses[0].get("cosine_score", 0.0)) if clauses else 0.0
-            window_days = 30
-            if clauses:
-                positive_windows = [
-                    int(c.get("policy_window_days", 30))
-                    for c in clauses[:2]
-                    if int(c.get("policy_window_days", 30)) > 0
-                ]
-                if positive_windows:
-                    window_days = max(positive_windows)
-
-            # Policy override note in a forked branch can loosen window-only review when documented
             override_note = state.get("policy_override_note")
+            msg_text = str(state.get("user_message") or "")
+            window_days, auto_limit_cents = resolve_effective_policy_bounds(
+                intent=intent,
+                user_message=msg_text,
+                clauses=clauses,
+                prior_refunds_90d=order.prior_refunds_90d if order else 0,
+            )
             hitl_required, risk, reasons = evaluate_policy_guard(
                 intent=intent,
                 requested_amount_cents=requested,
@@ -254,10 +252,16 @@ class GraphOpsEngine:
                 effective_tier=effective_tier,
                 policy_window_days=window_days,
                 top_cosine_score=top_cosine,
+                auto_limit_cents=auto_limit_cents,
                 policy_override_note=override_note,
+                negative_amount_detected=has_negative_amount(msg_text),
             )
 
-            if intent == "general_policy" and requested == 0:
+            if (
+                intent == "general_policy"
+                and requested == 0
+                and not has_negative_amount(msg_text)
+            ):
                 next_node = "respond"
                 outcome = "policy_info"
             elif hitl_required:
@@ -306,14 +310,9 @@ class GraphOpsEngine:
                 ],
                 "order_snapshot": state.get("order_snapshot"),
             }
-            if self.settings.webhook_url:
-                send_escalation_webhook(
-                    self.settings.webhook_url,
-                    self.settings.webhook_hmac_secret,
-                    {"event": "graphops.hitl_interrupt", "payload": payload},
-                )
 
             # Real LangGraph interrupt() suspends graph execution and persists checkpoint
+            # Note: outbound webhooks fire outside this node on __interrupt__ so resume never double-sends
             resume_val = interrupt(payload)
             decision_data = resume_val if isinstance(resume_val, dict) else {"decision": "rejected"}
             decision: HitlDecisionType = str(decision_data.get("decision") or "rejected")  # type: ignore[assignment]
@@ -407,13 +406,15 @@ class GraphOpsEngine:
                 "next_node": "respond",
             }
 
-        def respond_node(state: AgentState) -> dict[str, Any]:
+        def respond_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
             visited, step_count = _append_node(state, "respond")
+            configurable = (config or {}).get("configurable") or {}
+            client_ip = str(configurable.get("client_ip") or "127.0.0.1")
             response_text, exec_mode, rate_limited = synthesize_final_response(
                 state=dict(state),
                 settings=self.settings,
                 store=self.store,
-                client_ip=self._current_client_ip,
+                client_ip=client_ip,
             )
             return {
                 "step_count": step_count,
@@ -462,12 +463,15 @@ class GraphOpsEngine:
 
         return builder.compile(checkpointer=self.checkpointer)
 
-    def _config(self, workspace_id: str, thread_id: str) -> RunnableConfig:
+    def _config(
+        self, workspace_id: str, thread_id: str, client_ip: str = "127.0.0.1"
+    ) -> RunnableConfig:
         return {
             "configurable": {
                 "workspace_id": workspace_id,
                 "thread_id": thread_id,
                 "checkpoint_ns": "",
+                "client_ip": client_ip,
             }
         }
 
@@ -564,8 +568,7 @@ class GraphOpsEngine:
         fork_from_node: str | None = None,
         client_ip: str = "127.0.0.1",
     ) -> Iterator[dict[str, Any]]:
-        self._current_client_ip = client_ip
-        cfg = self._config(workspace_id, thread_id)
+        cfg = self._config(workspace_id, thread_id, client_ip=client_ip)
         pending_interrupt: dict[str, Any] | None = None
         t_node = time.perf_counter()
 
@@ -575,6 +578,12 @@ class GraphOpsEngine:
                 raw_list = update["__interrupt__"]
                 if raw_list:
                     pending_interrupt = _extract_interrupt_dict(raw_list[0])
+                    if self.settings.webhook_url:
+                        send_escalation_webhook(
+                            self.settings.webhook_url,
+                            self.settings.webhook_hmac_secret,
+                            {"event": "graphops.hitl_interrupt", "payload": pending_interrupt},
+                        )
                 last_cp = self._stamp_last_checkpoint(
                     workspace_id,
                     thread_id,
@@ -756,6 +765,10 @@ class GraphOpsEngine:
                     f"Modified amount must be between $0.00 and {format_cents(max_allowed)}."
                 )
 
+        # Mark thread running before invoking Command(resume=...) to reduce double-resume race window
+        running_thread = thread.model_copy(update={"status": "running"})
+        self.store.upsert_thread(workspace_id, running_thread)
+
         yield {
             "event": "thread_resuming",
             "data": {
@@ -770,18 +783,24 @@ class GraphOpsEngine:
             "reviewer_note": reviewer_note,
             "modified_amount_cents": modified_amount_cents,
         }
-        yield from self._stream_graph_execution(
-            workspace_id=workspace_id,
-            thread_id=thread_id,
-            graph_input=Command(resume=resume_payload),
-            title=thread.title,
-            initial_message=thread.initial_message,
-            scenario_key=thread.scenario_key,
-            parent_thread_id=thread.parent_thread_id,
-            parent_checkpoint_id=thread.parent_checkpoint_id,
-            fork_from_node=thread.fork_from_node,
-            client_ip=client_ip,
-        )
+        try:
+            yield from self._stream_graph_execution(
+                workspace_id=workspace_id,
+                thread_id=thread_id,
+                graph_input=Command(resume=resume_payload),
+                title=thread.title,
+                initial_message=thread.initial_message,
+                scenario_key=thread.scenario_key,
+                parent_thread_id=thread.parent_thread_id,
+                parent_checkpoint_id=thread.parent_checkpoint_id,
+                fork_from_node=thread.fork_from_node,
+                client_ip=client_ip,
+            )
+        except Exception:
+            # Restore interrupted status so operators can retry after a transient failure
+            reverted = thread.model_copy(update={"status": "interrupted"})
+            self.store.upsert_thread(workspace_id, reverted)
+            raise
 
     def fork_thread(
         self,
@@ -870,15 +889,7 @@ class GraphOpsEngine:
                     task_path=str(w.get("task_path") or ""),
                 )
 
-        # Pick the safe upstream node so downstream policy/guard nodes re-evaluate patched fields
-        if "user_message" in clean_patch or fork_from_node in ("__start__", "supervisor"):
-            as_node = "supervisor"
-        elif fork_from_node in ("triage", "policy_rag"):
-            as_node = fork_from_node
-        else:
-            as_node = "tool_lookup"
-
-        fork_cfg = self._config(workspace_id, new_thread_id)
+        # Pick the safe upstream node so downstream policy/lookup/guard nodes re-evaluate patched fields
         update_values: dict[str, Any] = {
             "thread_id": new_thread_id,
             "workspace_id": workspace_id,
@@ -889,6 +900,24 @@ class GraphOpsEngine:
             "outcome": None,
             **clean_patch,
         }
+        if "user_message" in clean_patch or fork_from_node in ("__start__", "initial_state", "supervisor"):
+            as_node = "supervisor"
+            update_values["order_snapshot"] = None
+            if "user_message" in clean_patch:
+                if "order_id" not in clean_patch:
+                    update_values["order_id"] = None
+                if "requested_amount_cents" not in clean_patch:
+                    update_values["requested_amount_cents"] = 0
+        elif "order_id" in clean_patch:
+            # Always re-run tool_lookup when order_id changes so stale snapshots are never reused
+            as_node = "policy_rag"
+            update_values["order_snapshot"] = None
+        elif fork_from_node in ("triage", "policy_rag"):
+            as_node = fork_from_node
+        else:
+            as_node = "tool_lookup"
+
+        fork_cfg = self._config(workspace_id, new_thread_id)
         # Persist branch header before executing forward
         self.store.upsert_thread(
             workspace_id,
@@ -955,11 +984,29 @@ class GraphOpsEngine:
             raise LookupError("Thread not found.")
         checkpoints = self.get_checkpoint_views(workspace_id, thread_id)
         pending_interrupt = checkpoints[-1].pending_interrupt if checkpoints else None
+        parent_summary: dict[str, Any] | None = None
+        if thread.parent_thread_id:
+            parent_thread = self.store.get_thread(workspace_id, thread.parent_thread_id)
+            if parent_thread:
+                p_cps = self.store.list_checkpoints(workspace_id, parent_thread.thread_id, "", limit=200)
+                p_state = p_cps[-1]["state_json"] if p_cps else {}
+                parent_summary = {
+                    "thread_id": parent_thread.thread_id,
+                    "title": parent_thread.title,
+                    "status": parent_thread.status,
+                    "outcome": parent_thread.outcome,
+                    "step_count": parent_thread.step_count,
+                    "order_id": p_state.get("order_id"),
+                    "requested_amount_cents": int(p_state.get("requested_amount_cents") or 0),
+                    "approved_amount_cents": int(p_state.get("approved_amount_cents") or 0),
+                    "risk_score": float(p_state.get("risk_score") or 0.0),
+                }
         return {
             "thread": thread.model_dump(),
             "checkpoints": [cp.model_dump() for cp in checkpoints],
             "pending_interrupt": pending_interrupt,
             "latest_state": checkpoints[-1].state if checkpoints else {},
+            "parent_summary": parent_summary,
         }
 
     def run_thread_sync(

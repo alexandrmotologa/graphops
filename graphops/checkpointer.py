@@ -77,7 +77,14 @@ class GraphOpsCheckpointSaver(BaseCheckpointSaver):
         workspace_id = str(configurable.get("workspace_id") or DEFAULT_DEMO_WORKSPACE)
         return workspace_id, thread_id, checkpoint_ns
 
-    def _row_to_tuple(self, workspace_id: str, thread_id: str, row: dict[str, Any]) -> CheckpointTuple:
+    def _row_to_tuple(
+        self,
+        workspace_id: str,
+        thread_id: str,
+        row: dict[str, Any],
+        *,
+        include_writes: bool = True,
+    ) -> CheckpointTuple:
         checkpoint_ns = str(row.get("checkpoint_ns") or "")
         checkpoint_id = str(row["checkpoint_id"])
         parent_id = row.get("parent_checkpoint_id")
@@ -88,15 +95,17 @@ class GraphOpsCheckpointSaver(BaseCheckpointSaver):
         metadata: CheckpointMetadata = _decode_typed(
             self.serde, str(row["metadata_type"]), str(row["metadata_b64"])
         )
-        write_rows = self.store.list_writes(workspace_id, thread_id, checkpoint_ns, checkpoint_id)
-        pending_writes = [
-            (
-                str(w["task_id"]),
-                str(w["channel"]),
-                _decode_typed(self.serde, str(w["value_type"]), str(w["value_b64"])),
-            )
-            for w in write_rows
-        ]
+        pending_writes: list[tuple[str, str, Any]] = []
+        if include_writes:
+            write_rows = self.store.list_writes(workspace_id, thread_id, checkpoint_ns, checkpoint_id)
+            pending_writes = [
+                (
+                    str(w["task_id"]),
+                    str(w["channel"]),
+                    _decode_typed(self.serde, str(w["value_type"]), str(w["value_b64"])),
+                )
+                for w in write_rows
+            ]
         cfg: RunnableConfig = {
             "configurable": {
                 "workspace_id": workspace_id,
@@ -160,7 +169,12 @@ class GraphOpsCheckpointSaver(BaseCheckpointSaver):
         for row in reversed(rows):
             if before_id and row["checkpoint_id"] >= before_id:
                 continue
-            tup = self._row_to_tuple(workspace_id, thread_id, row)
+            tup = self._row_to_tuple(
+                workspace_id,
+                thread_id,
+                row,
+                include_writes=(row is rows[-1]),
+            )
             if filter and not all(tup.metadata.get(k) == v for k, v in filter.items()):
                 continue
             yield tup
@@ -188,7 +202,7 @@ class GraphOpsCheckpointSaver(BaseCheckpointSaver):
             node_name = str(visited[-1])
         else:
             src = str(metadata.get("source") or "")
-            node_name = "__start__" if src in ("input", "") else src
+            node_name = "initial_state" if src == "loop" else ("__start__" if src in ("input", "") else src)
 
         pending_interrupt = None
         if isinstance(state_json.get("pending_interrupt"), dict):

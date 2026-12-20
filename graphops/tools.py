@@ -8,8 +8,12 @@ import re
 from graphops.config import AUTO_APPROVAL_LIMIT_CENTS, ORDER_ID_RE, format_cents
 from graphops.state import IntentType, OrderRecord, ToolCallRecord
 
-_AMOUNT_RE = re.compile(r"\$\s*(\d{1,5}(?:\.\d{1,2})?)")
-_USD_WORD_RE = re.compile(r"(\d{1,5}(?:\.\d{1,2})?)\s*(?:usd|dollars?)", re.IGNORECASE)
+_NEGATIVE_AMOUNT_RE = re.compile(r"-\s*\$\s*\d|\$\s*-\s*\d|-\s*\d+(?:\.\d{1,2})?\s*(?:usd|dollars?)", re.IGNORECASE)
+_AMOUNT_RE = re.compile(r"\$\s*(\d{1,3}(?:,\d{3})+|\d{1,6})(?:\.(\d{1,2}))?")
+_USD_WORD_RE = re.compile(
+    r"(\d{1,3}(?:,\d{3})+|\d{1,6})(?:\.(\d{1,2}))?\s*(?:usd|dollars?)",
+    re.IGNORECASE,
+)
 _CENTS_RE = re.compile(r"(\d{1,6})\s*cents", re.IGNORECASE)
 
 
@@ -18,19 +22,31 @@ def extract_order_id(text: str) -> str | None:
     return match.group(0).upper() if match else None
 
 
+def has_negative_amount(text: str) -> bool:
+    return bool(_NEGATIVE_AMOUNT_RE.search(text))
+
+
 def extract_amount_cents(text: str) -> int:
     match = _AMOUNT_RE.search(text) or _USD_WORD_RE.search(text)
     if match:
-        raw = match.group(1)
-        if "." in raw:
-            dollars, frac = raw.split(".", 1)
+        whole = match.group(1).replace(",", "")
+        frac = match.group(2)
+        if frac is not None:
             frac = (frac + "00")[:2]
-            return int(dollars) * 100 + int(frac)
-        return int(raw) * 100
+            return int(whole) * 100 + int(frac)
+        return int(whole) * 100
     cents_match = _CENTS_RE.search(text)
     if cents_match:
         return int(cents_match.group(1))
     return 0
+
+
+def is_damage_claim(text: str) -> bool:
+    lowered = text.lower()
+    return any(
+        kw in lowered
+        for kw in ("damaged", "broken", "cracked", "crushed", "defective", "faulty", "shattered")
+    )
 
 
 def classify_intent_deterministic(text: str) -> IntentType:
@@ -53,6 +69,43 @@ def compute_idempotency_key(thread_id: str, order_id: str | None, amount_cents: 
     return "idem_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:20]
 
 
+def resolve_effective_policy_bounds(
+    intent: IntentType,
+    user_message: str,
+    clauses: list[dict],
+    prior_refunds_90d: int = 0,
+) -> tuple[int, int]:
+    """Compute strictest applicable (policy_window_days, auto_limit_cents) from retrieved clauses."""
+    default_window = 14 if is_damage_claim(user_message) else 30
+    effective_limit = AUTO_APPROVAL_LIMIT_CENTS
+    matching_windows: list[int] = []
+
+    for clause in clauses:
+        code = str(clause.get("policy_code") or "").upper()
+        category = str(clause.get("category") or "").lower()
+        clause_window = int(clause.get("policy_window_days", 0) or 0)
+        clause_limit = int(clause.get("auto_limit_cents", AUTO_APPROVAL_LIMIT_CENTS))
+
+        if prior_refunds_90d > 0 and (category == "risk" or code == "POL-FRD-09"):
+            effective_limit = min(effective_limit, clause_limit)
+            continue
+
+        # Damage policy window is stricter than general 30d refund window
+        if code == "POL-DMG-08":
+            if is_damage_claim(user_message) and clause_window > 0:
+                matching_windows.append(clause_window)
+                effective_limit = min(effective_limit, clause_limit)
+            continue
+
+        if category == intent:
+            if clause_window > 0:
+                matching_windows.append(clause_window)
+            effective_limit = min(effective_limit, clause_limit)
+
+    effective_window = min(matching_windows) if matching_windows else default_window
+    return effective_window, max(0, effective_limit)
+
+
 def evaluate_policy_guard(
     intent: IntentType,
     requested_amount_cents: int,
@@ -60,22 +113,28 @@ def evaluate_policy_guard(
     effective_tier: str | None,
     policy_window_days: int,
     top_cosine_score: float,
+    auto_limit_cents: int = AUTO_APPROVAL_LIMIT_CENTS,
     policy_override_note: str | None = None,
+    negative_amount_detected: bool = False,
 ) -> tuple[bool, float, list[str]]:
     """Deterministically evaluate whether a request requires HITL interrupt()."""
     reasons: list[str] = []
     risk = 0.08
 
+    if negative_amount_detected:
+        reasons.append("Negative monetary value detected in request; manual verification required")
+        risk += 0.40
+
     if intent == "escalation":
         reasons.append("Explicit escalation intent requires human review")
         risk += 0.45
 
-    if intent == "general_policy" and requested_amount_cents == 0:
+    if intent == "general_policy" and requested_amount_cents == 0 and not negative_amount_detected:
         return False, 0.05, []
 
-    if requested_amount_cents > AUTO_APPROVAL_LIMIT_CENTS:
+    if requested_amount_cents > auto_limit_cents:
         reasons.append(
-            f"Requested amount {format_cents(requested_amount_cents)} exceeds automatic ceiling {format_cents(AUTO_APPROVAL_LIMIT_CENTS)}"
+            f"Requested amount {format_cents(requested_amount_cents)} exceeds automatic ceiling {format_cents(auto_limit_cents)}"
         )
         risk += min(0.45, 0.25 + (requested_amount_cents / 50_000.0))
 
@@ -84,6 +143,11 @@ def evaluate_policy_guard(
             reasons.append("No matching order record found in ledger")
             risk += 0.30
     else:
+        if requested_amount_cents > order.total_cents:
+            reasons.append(
+                f"Requested amount {format_cents(requested_amount_cents)} exceeds order total {format_cents(order.total_cents)}"
+            )
+            risk += 0.35
         if order.status == "refunded":
             reasons.append(f"Order {order.order_id} is already marked refunded in ledger")
             risk += 0.40
@@ -103,10 +167,11 @@ def evaluate_policy_guard(
         if effective_tier == "enterprise" and requested_amount_cents > 0:
             reasons.append("Enterprise tier financial adjustments require Finance Ops sign-off")
             risk += 0.22
-        if effective_tier == "vip" and requested_amount_cents > AUTO_APPROVAL_LIMIT_CENTS:
+        if effective_tier == "vip" and requested_amount_cents > auto_limit_cents:
             reasons.append("VIP retention credit evaluation requested alongside high-value refund")
             risk += 0.15
 
+    # policy_override_note documents simulation context and bypasses only the low-grounding cosine floor
     if top_cosine_score < 0.20 and not policy_override_note:
         reasons.append(f"Policy grounding score ({top_cosine_score:.2f}) fell below confidence floor (0.20)")
         risk += 0.20

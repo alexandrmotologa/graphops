@@ -120,11 +120,24 @@ export interface ThreadSummary {
   updated_at?: string | null;
 }
 
+export interface ParentSummary {
+  thread_id: string;
+  title: string;
+  status: ThreadStatus;
+  outcome: string | null;
+  step_count: number;
+  order_id: string | null;
+  requested_amount_cents: number;
+  approved_amount_cents: number;
+  risk_score: number;
+}
+
 export interface ThreadDetailResponse {
   thread: ThreadSummary;
   checkpoints: CheckpointView[];
   pending_interrupt: InterruptPayload | null;
   latest_state?: Record<string, unknown>;
+  parent_summary?: ParentSummary | null;
 }
 
 export interface HealthResponse {

@@ -42,6 +42,49 @@ interface TimelineEntry {
   tone: "cyan" | "emerald" | "amber" | "rose" | "slate";
 }
 
+const NODE_SPECS: Record<string, { role: string; rule: string }> = {
+  supervisor: {
+    role: "Routes intake requests and enforces the graph step circuit breaker.",
+    rule: "Transitions to escalation_fallback when step_count >= 12.",
+  },
+  triage: {
+    role: "Extracts intent, order identifier, and integer-cent amount from ticket text.",
+    rule: "Parses thousands separators ($1,200.50) and flags negative monetary strings.",
+  },
+  policy_rag: {
+    role: "Runs hybrid policy retrieval combining cosine vector search and full-text rank.",
+    rule: "Reciprocal Rank Fusion (k = 60) over vector(384) HNSW and tsvector GIN.",
+  },
+  tool_lookup: {
+    role: "Reads the deterministic order ledger snapshot for the extracted order ID.",
+    rule: "Fetches tier, total cents, delivery age, dispute status, and 90-day refund history.",
+  },
+  action_guard: {
+    role: "Evaluates financial ceilings, policy windows, velocity flags, and grounding score.",
+    rule: "Applies the strictest auto_limit_cents and window_days across matching policy clauses.",
+  },
+  hitl_pause: {
+    role: "Suspends LangGraph execution using interrupt() until an operator signs off.",
+    rule: "Resumes via Command(resume=...) with approved, modified, or rejected decision.",
+  },
+  execute: {
+    role: "Records an approved or auto-approved ledger adjustment.",
+    rule: "Computes SHA-256 idempotency_key from thread_id, order_id, and approved cents.",
+  },
+  reject_case: {
+    role: "Records a policy-cited denial with zero disbursed funds.",
+    rule: "Sets approved_amount_cents = 0 and appends appeal instructions.",
+  },
+  escalation_fallback: {
+    role: "Safety circuit breaker stopping infinite supervisor routing loops.",
+    rule: "Marks thread loop_guard_escalated for manual operator intervention.",
+  },
+  respond: {
+    role: "Compiles the grounded final resolution citing retrieved policy codes.",
+    rule: "Uses optional LLM JSON output with deterministic fallback when keys are absent.",
+  },
+};
+
 function statusBadgeClass(status: string | undefined): string {
   switch (status) {
     case "completed":
@@ -122,7 +165,7 @@ export default function StudioPage() {
     const nextDurations: Record<string, number> = {};
     const nextTimeline: TimelineEntry[] = [];
     for (const cp of cps) {
-      if (cp.node_name === "__start__" || cp.node_name === "loop") continue;
+      if (cp.node_name === "__start__" || cp.node_name === "initial_state" || cp.node_name === "loop") continue;
       const isRejected = cp.node_name === "reject_case";
       nextStatuses[cp.node_name] = isRejected ? "rejected" : "completed";
       if (cp.duration_ms > 0) nextDurations[cp.node_name] = cp.duration_ms;
@@ -449,19 +492,36 @@ export default function StudioPage() {
         onSelectNode={(id) => setSelectedNode((prev) => (prev === id ? null : id))}
       />
 
-      {selectedNode && selectedNodeCheckpoint && (
+      {selectedNode && (
         <section className="surface-elevated rounded-lg p-3.5">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <h3 className="font-display text-sm font-semibold text-[#f8fafc]">
-              Node Snapshot: {humanizeLabel(selectedNode)}
-            </h3>
-            <span className="nowrap-control font-mono-tech text-xs text-[#94a3b8]">
-              {shortId(selectedNodeCheckpoint.checkpoint_id, 10)}
-            </span>
+            <div>
+              <h3 className="font-display text-sm font-semibold text-[#f8fafc]">
+                Node Inspector: {humanizeLabel(selectedNode)}
+              </h3>
+              {NODE_SPECS[selectedNode] && (
+                <p className="mt-0.5 text-xs text-[#94a3b8]">
+                  {NODE_SPECS[selectedNode].role} Rule:{" "}
+                  <span className="text-[#cbd5e1]">{NODE_SPECS[selectedNode].rule}</span>
+                </p>
+              )}
+            </div>
+            {selectedNodeCheckpoint && (
+              <span className="nowrap-control font-mono-tech text-xs text-[#94a3b8]">
+                {shortId(selectedNodeCheckpoint.checkpoint_id, 10)}
+              </span>
+            )}
           </div>
-          <pre className="max-h-56 overflow-auto rounded-md border border-[#1e293b] bg-[#0b1120] p-3 font-mono-tech text-xs text-[#cbd5e1]">
-            {JSON.stringify(selectedNodeCheckpoint.state, null, 2)}
-          </pre>
+          {selectedNodeCheckpoint ? (
+            <pre className="max-h-56 overflow-auto rounded-md border border-[#1e293b] bg-[#0b1120] p-3 font-mono-tech text-xs text-[#cbd5e1]">
+              {JSON.stringify(selectedNodeCheckpoint.state, null, 2)}
+            </pre>
+          ) : (
+            <p className="rounded-md border border-dashed border-[#273549] bg-[#0b1120] px-3 py-3 text-xs text-[#94a3b8]">
+              This node has not executed in the current view. Run a workflow to inspect its live
+              serialized state snapshot.
+            </p>
+          )}
         </section>
       )}
 

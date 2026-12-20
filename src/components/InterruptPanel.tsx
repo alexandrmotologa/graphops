@@ -32,6 +32,11 @@ export function InterruptPanel({
 
   const reasons = interrupt.reasons ?? [];
   const cited = interrupt.cited_policies ?? [];
+  const orderTotalCents = interrupt.order_snapshot?.total_cents;
+  const isOverpayment =
+    typeof orderTotalCents === "number" &&
+    typeof interrupt.requested_amount_cents === "number" &&
+    interrupt.requested_amount_cents > orderTotalCents;
 
   async function handleAction(decision: HitlDecision) {
     setError(null);
@@ -85,6 +90,17 @@ export function InterruptPanel({
           {formatCents(interrupt.requested_amount_cents)}
         </span>
       </div>
+
+      {isOverpayment && (
+        <p
+          role="alert"
+          className="mb-3 rounded-md border border-[#f43f5e]/50 bg-[#2b121b]/80 px-2.5 py-2 text-xs text-[#fecdd3]"
+        >
+          Overpayment guard: requested {formatCents(interrupt.requested_amount_cents)} exceeds the
+          order total of {formatCents(orderTotalCents)}. Consider modifying the payout amount or
+          rejecting the claim.
+        </p>
+      )}
 
       {reasons.length > 0 && (
         <ul className="mb-3 space-y-1 rounded-md border border-[#f59e0b]/25 bg-[#0b1120]/70 p-2.5 text-xs text-[#fde68a]">

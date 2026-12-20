@@ -11,6 +11,8 @@ export function humanizeLabel(raw: string | null | undefined): string {
   if (!raw) return "Pending";
   const map: Record<string, string> = {
     __start__: "Start",
+    initial_state: "Init",
+    loop: "Init",
     supervisor: "Supervisor",
     triage: "Triage",
     policy_rag: "Policy RAG",

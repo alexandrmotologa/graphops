@@ -75,10 +75,17 @@ def _validate_thread_id(thread_id: str) -> str:
     return thread_id
 
 
+def _csv_safe(value: Any) -> Any:
+    if isinstance(value, str) and value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+    if settings.env == "production":
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
     return request.client.host if request.client else "127.0.0.1"
 
 
@@ -343,18 +350,18 @@ def export_thread(
         writer.writerow(
             [
                 cp.get("step_index"),
-                cp.get("checkpoint_id"),
-                cp.get("parent_checkpoint_id") or "",
-                cp.get("node_name"),
+                _csv_safe(cp.get("checkpoint_id")),
+                _csv_safe(cp.get("parent_checkpoint_id") or ""),
+                _csv_safe(cp.get("node_name")),
                 cp.get("duration_ms"),
-                s.get("intent") or "",
-                s.get("order_id") or "",
+                _csv_safe(s.get("intent") or ""),
+                _csv_safe(s.get("order_id") or ""),
                 s.get("requested_amount_cents") or 0,
                 s.get("approved_amount_cents") or 0,
                 s.get("risk_score") or 0,
-                s.get("outcome") or "",
-                s.get("hitl_decision") or "",
-                s.get("hitl_reviewer") or "",
+                _csv_safe(s.get("outcome") or ""),
+                _csv_safe(s.get("hitl_decision") or ""),
+                _csv_safe(s.get("hitl_reviewer") or ""),
             ]
         )
     return Response(

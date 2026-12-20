@@ -19,7 +19,7 @@ import {
   forkThread,
 } from "@/lib/api";
 import { formatCents, formatRelativeTime, humanizeLabel, shortId } from "@/lib/format";
-import type { CheckpointView, CustomerTier, ThreadSummary } from "@/lib/types";
+import type { CheckpointView, CustomerTier, ParentSummary, ThreadSummary } from "@/lib/types";
 
 function CheckpointsContent() {
   const searchParams = useSearchParams();
@@ -28,10 +28,12 @@ function CheckpointsContent() {
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(initialThreadId);
   const [activeThread, setActiveThread] = useState<ThreadSummary | null>(null);
+  const [parentSummary, setParentSummary] = useState<ParentSummary | null>(null);
   const [checkpoints, setCheckpoints] = useState<CheckpointView[]>([]);
   const [selectedCpId, setSelectedCpId] = useState<string | null>(null);
 
   const [forkTitle, setForkTitle] = useState("");
+  const [forkMessage, setForkMessage] = useState("");
   const [forkOrderId, setForkOrderId] = useState("");
   const [forkDollars, setForkDollars] = useState("");
   const [forkTier, setForkTier] = useState<"" | CustomerTier>("");
@@ -77,6 +79,7 @@ function CheckpointsContent() {
       .then((detail) => {
         if (!active) return;
         setActiveThread(detail.thread);
+        setParentSummary(detail.parent_summary ?? null);
         setCheckpoints(detail.checkpoints);
         const preferredCp =
           detail.checkpoints.find((c) => c.node_name === "tool_lookup") ??
@@ -110,6 +113,7 @@ function CheckpointsContent() {
     setNotice(null);
 
     const patch: Record<string, unknown> = {};
+    if (forkMessage.trim()) patch.user_message = forkMessage.trim();
     if (forkOrderId.trim()) patch.order_id = forkOrderId.trim().toUpperCase();
     if (forkDollars.trim()) {
       const parsed = Number(forkDollars);
@@ -136,6 +140,7 @@ function CheckpointsContent() {
         )}). Original thread unchanged.`,
       });
       setForkTitle("");
+      setForkMessage("");
       setForkNote("");
       await loadThreadList(forked.thread.thread_id);
     } catch (err) {
@@ -300,7 +305,9 @@ function CheckpointsContent() {
 
                 {/* Step rail */}
                 <div className="flex gap-1.5 overflow-x-auto pb-2">
-                  {checkpoints.map((cp) => {
+                  {checkpoints
+                    .filter((cp) => cp.node_name !== "initial_state" && cp.node_name !== "loop")
+                    .map((cp) => {
                     const active = cp.checkpoint_id === selectedCpId;
                     return (
                       <button
@@ -328,6 +335,47 @@ function CheckpointsContent() {
                     );
                   })}
                 </div>
+                {parentSummary && (
+                  <div className="mt-3 rounded-md border border-[#06b6d4]/35 bg-[#0b1120] p-3 text-xs">
+                    <p className="mb-2 font-display font-semibold text-[#67e8f9]">
+                      Parent vs Fork Comparison
+                    </p>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <div className="rounded border border-[#1e293b] bg-[#111827] p-2">
+                        <p className="text-[11px] text-[#94a3b8]">Parent ({shortId(parentSummary.thread_id, 7)})</p>
+                        <p className="mt-0.5 font-medium text-[#f8fafc]">
+                          {humanizeLabel(parentSummary.outcome ?? parentSummary.status)}
+                        </p>
+                        <p className="mt-0.5 font-mono-tech text-[11px] text-[#cbd5e1]">
+                          Order {parentSummary.order_id ?? "N/A"} | Req{" "}
+                          {formatCents(parentSummary.requested_amount_cents)} | App{" "}
+                          {formatCents(parentSummary.approved_amount_cents)} | Risk{" "}
+                          {parentSummary.risk_score.toFixed(2)}
+                        </p>
+                      </div>
+                      <div className="rounded border border-[#06b6d4]/30 bg-[#111827] p-2">
+                        <p className="text-[11px] text-[#67e8f9]">
+                          Fork ({shortId(activeThread.thread_id, 7)})
+                        </p>
+                        <p className="mt-0.5 font-medium text-[#f8fafc]">
+                          {humanizeLabel(activeThread.outcome ?? activeThread.status)}
+                        </p>
+                        <p className="mt-0.5 font-mono-tech text-[11px] text-[#cbd5e1]">
+                          Order {activeThread.order_id ?? "N/A"} | Req{" "}
+                          {formatCents(
+                            Number(checkpoints[checkpoints.length - 1]?.state.requested_amount_cents ?? 0)
+                          )}{" "}
+                          | App{" "}
+                          {formatCents(
+                            Number(checkpoints[checkpoints.length - 1]?.state.approved_amount_cents ?? 0)
+                          )}{" "}
+                          | Risk{" "}
+                          {Number(checkpoints[checkpoints.length - 1]?.state.risk_score ?? 0).toFixed(2)}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </section>
             )}
 
@@ -451,6 +499,18 @@ function CheckpointsContent() {
                       </select>
                     </label>
                   </div>
+
+                  <label className="mt-3 block text-xs text-[#cbd5e1]">
+                    <span className="mb-1 block font-medium">Override message (optional, re-triages branch)</span>
+                    <input
+                      type="text"
+                      maxLength={1200}
+                      value={forkMessage}
+                      onChange={(e) => setForkMessage(e.target.value)}
+                      placeholder="Leave empty to keep the original ticket message."
+                      className="w-full rounded-md border border-[#334155] bg-[#0b1120] px-2.5 py-1.5 text-sm text-[#f8fafc] placeholder-[#64748b] focus:border-[#06b6d4] focus:outline-none"
+                    />
+                  </label>
 
                   <label className="mt-3 block text-xs text-[#cbd5e1]">
                     <span className="mb-1 block font-medium">Policy override note (optional)</span>

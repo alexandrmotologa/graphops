@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { BookOpen, Database, GitBranch, Network } from "lucide-react";
 import { useEffect, useState } from "react";
-import { fetchHealth } from "@/lib/api";
+import { fetchHealth, getWorkspaceId } from "@/lib/api";
 import { humanizeLabel } from "@/lib/format";
 
 const NAV_ITEMS = [
@@ -17,8 +17,10 @@ export function AppHeader() {
   const pathname = usePathname();
   const [backendLabel, setBackendLabel] = useState<string>("Connecting");
   const [isHealthy, setIsHealthy] = useState<boolean>(false);
+  const [workspaceId, setWorkspaceId] = useState<string>("");
 
   useEffect(() => {
+    setWorkspaceId(getWorkspaceId());
     let active = true;
     fetchHealth()
       .then((h) => {
@@ -105,6 +107,14 @@ export function AppHeader() {
         </div>
 
         <div className="flex items-center gap-2">
+          {workspaceId && (
+            <span
+              title="Isolated browser workspace identifier sent via X-Workspace-Id"
+              className="nowrap-control hidden items-center rounded-md border border-[#273549] bg-[#111827] px-2 py-1 font-mono-tech text-[11px] text-[#94a3b8] md:inline-flex"
+            >
+              {workspaceId}
+            </span>
+          )}
           <span
             className={`nowrap-control inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium font-mono-tech ${
               isHealthy
