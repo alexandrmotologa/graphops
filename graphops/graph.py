@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import time
 import uuid
@@ -52,8 +53,10 @@ from graphops.state import (
 )
 from graphops.store import GraphOpsStore
 from graphops.tools import (
+    build_approval_receipt_record,
     build_execution_record,
     classify_intent_deterministic,
+    compute_approval_payload_hash,
     evaluate_policy_guard,
     extract_amount_cents,
     extract_order_id,
@@ -338,6 +341,7 @@ class GraphOpsEngine:
                 "risk_reasons": reasons,
                 "hitl_required": hitl_required,
                 "hitl_reason": "; ".join(reasons) if reasons else None,
+                "effective_auto_limit_cents": auto_limit_cents,
                 **routing_fields,
                 "next_node": next_node,
                 "outcome": outcome,
@@ -404,6 +408,23 @@ class GraphOpsEngine:
             elif decision == "rejected":
                 approved = 0
 
+            observations = list(state.get("tool_observations") or [])
+            receipt_digest: str | None = None
+            resolved_actor_id = str(actor_id)[:80] if actor_id else reviewer
+            if decision in ("approved", "modified"):
+                receipt_rec, receipt_digest = build_approval_receipt_record(
+                    thread_id=str(state.get("thread_id") or ""),
+                    order_id=state.get("order_id"),
+                    approved_amount_cents=approved,
+                    order_state_hash=state.get("order_state_hash"),
+                    decision=decision,
+                    actor_id=resolved_actor_id,
+                    authority_policy_version=str(authority_policy_version)
+                    if authority_policy_version
+                    else None,
+                )
+                observations.append(receipt_rec.model_dump())
+
             return {
                 "step_count": step_count,
                 "visited_nodes": visited,
@@ -418,6 +439,7 @@ class GraphOpsEngine:
                 "hitl_auth_method": auth_method,
                 "hitl_delegated_by": str(delegated_by)[:80] if delegated_by else None,
                 "hitl_resumed_at": resumed_at,
+                "hitl_approval_payload_hash": receipt_digest,
                 "authority_policy_version": str(authority_policy_version)
                 if authority_policy_version
                 else None,
@@ -425,6 +447,7 @@ class GraphOpsEngine:
                 "hitl_policy_eval_snapshot": dict(policy_eval_snapshot)
                 if isinstance(policy_eval_snapshot, dict)
                 else None,
+                "tool_observations": observations,
                 "approved_amount_cents": approved,
                 "next_node": "reject_case" if decision == "rejected" else "execute",
                 "outcome": decision,
@@ -436,12 +459,94 @@ class GraphOpsEngine:
         def execute_node(state: AgentState) -> dict[str, Any]:
             visited, step_count = _append_node(state, "execute")
             observations = list(state.get("tool_observations") or [])
+            hitl_decision = state.get("hitl_decision")
             amount = int(
                 state.get("approved_amount_cents")
-                if state.get("hitl_decision") in ("approved", "modified")
+                if hitl_decision in ("approved", "modified")
                 else state.get("requested_amount_cents") or 0
             )
-            mode = state.get("hitl_decision") or "auto_approved"
+            mode = hitl_decision or "auto_approved"
+
+            # Fail-closed verification gate before any ledger disbursement
+            verified = False
+            fail_reason = "Unverified approval state."
+            if mode in ("approved", "modified") or hitl_decision is not None:
+                if hitl_decision not in ("approved", "modified"):
+                    fail_reason = f"Invalid HITL decision '{hitl_decision}' reached execute_node."
+                else:
+                    expected_digest = compute_approval_payload_hash(
+                        thread_id=str(state.get("thread_id") or ""),
+                        order_id=state.get("order_id"),
+                        approved_amount_cents=amount,
+                        order_state_hash=state.get("order_state_hash"),
+                        decision=hitl_decision,
+                        actor_id=state.get("hitl_actor_id") or state.get("hitl_reviewer"),
+                        authority_policy_version=state.get("authority_policy_version"),
+                    )
+                    state_digest = str(state.get("hitl_approval_payload_hash") or "")
+                    state_digest_ok = bool(state_digest) and hmac.compare_digest(
+                        state_digest, expected_digest
+                    )
+                    receipt_ok = any(
+                        isinstance(obs, dict)
+                        and obs.get("tool_name") == "record_hitl_approval_receipt"
+                        and obs.get("status") == "ok"
+                        and isinstance(obs.get("data"), dict)
+                        and hmac.compare_digest(
+                            str(obs["data"].get("payload_digest") or ""),
+                            expected_digest,
+                        )
+                        for obs in observations
+                    )
+                    if state_digest_ok and receipt_ok:
+                        verified = True
+                    else:
+                        fail_reason = (
+                            "Missing or mismatched record_hitl_approval_receipt digest "
+                            "for target payout payload."
+                        )
+            else:
+                effective_limit = int(
+                    state["effective_auto_limit_cents"]
+                    if state.get("effective_auto_limit_cents") is not None
+                    else AUTO_APPROVAL_LIMIT_CENTS
+                )
+                if state.get("hitl_required") is False and 0 <= amount <= effective_limit:
+                    verified = True
+                else:
+                    fail_reason = (
+                        f"Auto-approved payout ({format_cents(amount)}) violated policy guard "
+                        f"(hitl_required={state.get('hitl_required')}, limit={format_cents(effective_limit)})."
+                    )
+
+            if not verified:
+                observations.append(
+                    ToolCallRecord(
+                        tool_name="verify_approval_receipt",
+                        input_summary=(
+                            f"order={state.get('order_id') or 'N/A'}, "
+                            f"attempted={format_cents(amount)}, mode={mode}"
+                        ),
+                        output_summary=f"Execution blocked (fail-closed): {fail_reason}",
+                        data={
+                            "order_id": state.get("order_id"),
+                            "attempted_amount_cents": amount,
+                            "mode": mode,
+                            "reason": fail_reason,
+                        },
+                        status="blocked",
+                    ).model_dump()
+                )
+                return {
+                    "step_count": step_count,
+                    "visited_nodes": visited,
+                    "last_node": "execute",
+                    "approved_amount_cents": 0,
+                    "tool_observations": observations,
+                    "outcome": "blocked_unverified_approval",
+                    "next_node": "respond",
+                }
+
             rec = build_execution_record(
                 thread_id=str(state.get("thread_id") or ""),
                 order_id=state.get("order_id"),
@@ -1062,11 +1167,20 @@ class GraphOpsEngine:
                 )
 
         # Pick the safe upstream node so downstream policy/lookup/guard nodes re-evaluate patched fields
+        target_state = upcast_checkpoint_state(target_row.get("state_json") or {})
+        execution_tool_names = {
+            "issue_ledger_adjustment",
+            "record_claim_denial",
+            "record_hitl_approval_receipt",
+            "verify_approval_receipt",
+        }
         update_values: dict[str, Any] = {
             "schema_version": CURRENT_SCHEMA_VERSION,
             "graph_version": GRAPH_TOPOLOGY_VERSION,
             "thread_id": new_thread_id,
             "workspace_id": workspace_id,
+            "approved_amount_cents": 0,
+            "effective_auto_limit_cents": None,
             "hitl_decision": None,
             "hitl_reviewer": None,
             "hitl_note": None,
@@ -1077,6 +1191,7 @@ class GraphOpsEngine:
             "hitl_auth_method": None,
             "hitl_delegated_by": None,
             "hitl_resumed_at": None,
+            "hitl_approval_payload_hash": None,
             "authority_policy_version": None,
             "hitl_role_cap_cents": None,
             "hitl_policy_eval_snapshot": None,
@@ -1092,6 +1207,7 @@ class GraphOpsEngine:
             as_node = "supervisor"
             update_values["order_snapshot"] = None
             update_values["order_state_hash"] = None
+            update_values["tool_observations"] = []
             if "user_message" in clean_patch:
                 if "order_id" not in clean_patch:
                     update_values["order_id"] = None
@@ -1102,11 +1218,18 @@ class GraphOpsEngine:
             as_node = "policy_rag"
             update_values["order_snapshot"] = None
             update_values["order_state_hash"] = None
+            update_values["tool_observations"] = []
         elif fork_from_node in ("triage", "policy_rag"):
             as_node = fork_from_node
             update_values["order_state_hash"] = None
+            update_values["tool_observations"] = []
         else:
             as_node = "tool_lookup"
+            update_values["tool_observations"] = [
+                obs
+                for obs in (target_state.get("tool_observations") or [])
+                if isinstance(obs, dict) and obs.get("tool_name") not in execution_tool_names
+            ]
 
         fork_cfg = self._config(workspace_id, new_thread_id)
         # Persist branch header before executing forward

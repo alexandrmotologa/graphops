@@ -19,7 +19,7 @@ from graphops.state import (
     TeamQueueType,
 )
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 AUTHORITY_POLICY_VERSION = "auth-policy-2026-12-v1"
 
 AUTHORITY_RANK: dict[AuthorityRoleType, int] = {
@@ -52,6 +52,8 @@ _LATEST_OPTIONAL_DEFAULTS: dict[str, Any] = {
     "hitl_auth_method": None,
     "hitl_delegated_by": None,
     "hitl_resumed_at": None,
+    "effective_auto_limit_cents": None,
+    "hitl_approval_payload_hash": None,
     "authority_policy_version": None,
     "hitl_role_cap_cents": None,
     "hitl_policy_eval_snapshot": None,

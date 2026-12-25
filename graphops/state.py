@@ -110,6 +110,7 @@ class AgentState(TypedDict, total=False):
     risk_reasons: list[str]
     hitl_required: bool
     hitl_reason: str | None
+    effective_auto_limit_cents: int | None
     assigned_team: TeamQueueType | None
     required_authority_role: AuthorityRoleType | None
     sla_due_at: str | None
@@ -124,6 +125,7 @@ class AgentState(TypedDict, total=False):
     hitl_auth_method: AuthMethodType | None
     hitl_delegated_by: str | None
     hitl_resumed_at: str | None
+    hitl_approval_payload_hash: str | None
     authority_policy_version: str | None
     hitl_role_cap_cents: int | None
     hitl_policy_eval_snapshot: dict[str, Any] | None

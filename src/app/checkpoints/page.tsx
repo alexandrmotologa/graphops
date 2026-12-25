@@ -394,6 +394,14 @@ function CheckpointsContent() {
                         Delegated by: {String(latestCpState.hitl_delegated_by)}
                       </span>
                     )}
+                    {Boolean(latestCpState.hitl_approval_payload_hash) && (
+                      <span
+                        title={String(latestCpState.hitl_approval_payload_hash)}
+                        className="nowrap-control rounded border border-[#10b981]/35 bg-[#0b1120] px-2 py-0.5 font-mono-tech text-[#a7f3d0]"
+                      >
+                        Receipt: {shortId(String(latestCpState.hitl_approval_payload_hash), 8)}
+                      </span>
+                    )}
                   </div>
                 )}
 

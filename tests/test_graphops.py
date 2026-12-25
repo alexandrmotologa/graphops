@@ -1125,3 +1125,205 @@ def test_v2_checkpoint_without_v3_snapshot_fields_upcasts_cleanly(tmp_path: Path
     final_state = resumed["checkpoints"][-1]["state"]
     assert final_state["authority_policy_version"] == AUTHORITY_POLICY_VERSION
     assert final_state["hitl_role_cap_cents"] == 50_000
+
+
+def test_hitl_resume_emits_and_verifies_tool_approval_receipt(tmp_path: Path) -> None:
+    engine = _make_engine(tmp_path)
+    ws = "ws_rcpt_v13"
+    paused = engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid = paused["thread"]["thread_id"]
+    resumed = engine.resume_thread_sync(
+        workspace_id=ws,
+        thread_id=tid,
+        decision="approved",
+        reviewer_name="Ops Lead",
+        authority_role="ops_lead",
+        actor_type="human_user",
+        actor_id="ops:lead-1",
+        source_system="studio_ui",
+    )
+    assert resumed["thread"]["status"] == "completed"
+    assert resumed["thread"]["outcome"] == "approved"
+    final_state = resumed["checkpoints"][-1]["state"]
+    observations = final_state["tool_observations"]
+    tool_names = [obs["tool_name"] for obs in observations]
+    assert "record_hitl_approval_receipt" in tool_names
+    assert "issue_ledger_adjustment" in tool_names
+    assert tool_names.index("record_hitl_approval_receipt") < tool_names.index("issue_ledger_adjustment")
+    rcpt = next(obs for obs in observations if obs["tool_name"] == "record_hitl_approval_receipt")
+    assert rcpt["status"] == "ok"
+    assert final_state["hitl_approval_payload_hash"] == rcpt["data"]["payload_digest"]
+    assert final_state["approved_amount_cents"] == 18_000
+
+
+def test_post_execute_fork_strips_parent_receipt_and_forces_fresh_interrupt(
+    tmp_path: Path,
+) -> None:
+    engine = _make_engine(tmp_path)
+    ws = "ws_fork_rcpt_v13"
+    paused = engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    parent_tid = paused["thread"]["thread_id"]
+    completed = engine.resume_thread_sync(
+        workspace_id=ws,
+        thread_id=parent_tid,
+        decision="approved",
+        reviewer_name="Ops Lead",
+        authority_role="ops_lead",
+        actor_type="human_user",
+        actor_id="ops:lead-1",
+        source_system="studio_ui",
+    )
+    assert completed["thread"]["outcome"] == "approved"
+    parent_rcpt = next(
+        obs
+        for obs in completed["checkpoints"][-1]["state"]["tool_observations"]
+        if obs["tool_name"] == "record_hitl_approval_receipt"
+    )
+    exec_cp = next(cp for cp in completed["checkpoints"] if cp["node_name"] == "execute")
+
+    forked = engine.fork_thread(
+        workspace_id=ws,
+        source_thread_id=parent_tid,
+        checkpoint_id=exec_cp["checkpoint_id"],
+        title="Post-Execute Fork Audit",
+    )
+    child_tid = forked["thread"]["thread_id"]
+    assert child_tid != parent_tid
+    assert forked["thread"]["status"] == "interrupted"
+    assert forked["pending_interrupt"] is not None
+
+    child_obs = forked["checkpoints"][-1]["state"]["tool_observations"]
+    assert not any(
+        obs["tool_name"] in ("issue_ledger_adjustment", "record_hitl_approval_receipt")
+        for obs in child_obs
+    )
+    assert forked["checkpoints"][-1]["state"]["approved_amount_cents"] == 0
+    assert forked["checkpoints"][-1]["state"]["hitl_approval_payload_hash"] is None
+
+    # Resuming the child produces a fresh receipt bound to the child thread_id
+    child_resumed = engine.resume_thread_sync(
+        workspace_id=ws,
+        thread_id=child_tid,
+        decision="approved",
+        reviewer_name="Ops Lead",
+        authority_role="ops_lead",
+        actor_type="human_user",
+        actor_id="ops:lead-1",
+        source_system="studio_ui",
+    )
+    assert child_resumed["thread"]["status"] == "completed"
+    child_rcpt = next(
+        obs
+        for obs in child_resumed["checkpoints"][-1]["state"]["tool_observations"]
+        if obs["tool_name"] == "record_hitl_approval_receipt"
+    )
+    assert child_rcpt["data"]["thread_id"] == child_tid
+    assert child_rcpt["data"]["payload_digest"] != parent_rcpt["data"]["payload_digest"]
+
+
+def test_execute_node_fails_closed_when_approval_receipt_missing_or_tampered(
+    tmp_path: Path,
+) -> None:
+    engine = _make_engine(tmp_path)
+    ws = "ws_tamper_v13"
+
+    # Case A: Missing tool-written receipt with typed hitl_decision='approved'
+    paused_a = engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid_a = paused_a["thread"]["thread_id"]
+    cfg_a = engine._config(ws, tid_a)
+    engine.graph.update_state(
+        cfg_a,
+        {
+            "hitl_decision": "approved",
+            "hitl_reviewer": "Spoofed Operator",
+            "hitl_actor_id": "spoof:1",
+            "approved_amount_cents": 18_000,
+            "hitl_approval_payload_hash": None,
+            "next_node": "execute",
+        },
+        as_node="hitl_pause",
+    )
+    out_a = engine.graph.invoke(None, cfg_a)
+    assert out_a["outcome"] == "blocked_unverified_approval"
+    assert out_a["approved_amount_cents"] == 0
+    assert not any(obs["tool_name"] == "issue_ledger_adjustment" for obs in out_a["tool_observations"])
+    assert any(
+        obs["tool_name"] == "verify_approval_receipt" and obs["status"] == "blocked"
+        for obs in out_a["tool_observations"]
+    )
+    assert "blocked at $0.00" in out_a["final_response"].lower()
+
+    # Case B: Tampered receipt digest mismatch (e.g. amount bumped after receipt creation)
+    paused_b = engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid_b = paused_b["thread"]["thread_id"]
+    cfg_b = engine._config(ws, tid_b)
+    engine.graph.update_state(
+        cfg_b,
+        {
+            "hitl_decision": "approved",
+            "hitl_reviewer": "Ops Lead",
+            "hitl_actor_id": "ops:1",
+            "approved_amount_cents": 18_000,
+            "hitl_approval_payload_hash": "0" * 64,
+            "tool_observations": [
+                {
+                    "tool_name": "record_hitl_approval_receipt",
+                    "input_summary": "tampered",
+                    "output_summary": "tampered",
+                    "data": {"payload_digest": "f" * 64},
+                    "status": "ok",
+                }
+            ],
+            "next_node": "execute",
+        },
+        as_node="hitl_pause",
+    )
+    out_b = engine.graph.invoke(None, cfg_b)
+    assert out_b["outcome"] == "blocked_unverified_approval"
+    assert out_b["approved_amount_cents"] == 0
+    assert not any(obs["tool_name"] == "issue_ledger_adjustment" for obs in out_b["tool_observations"])
+
+
+def test_auto_approved_cannot_bypass_effective_auto_limit_in_execute_node(
+    tmp_path: Path,
+) -> None:
+    engine = _make_engine(tmp_path)
+    ws = "ws_autolimit_v13"
+    paused = engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid = paused["thread"]["thread_id"]
+    cfg = engine._config(ws, tid)
+    engine.graph.update_state(
+        cfg,
+        {
+            "hitl_required": False,
+            "hitl_decision": None,
+            "effective_auto_limit_cents": 5_000,
+            "requested_amount_cents": 12_000,
+            "approved_amount_cents": 0,
+            "next_node": "execute",
+        },
+        as_node="action_guard",
+    )
+    out = engine.graph.invoke(None, cfg)
+    assert out["outcome"] == "blocked_unverified_approval"
+    assert out["approved_amount_cents"] == 0
+    assert not any(obs["tool_name"] == "issue_ledger_adjustment" for obs in out["tool_observations"])
+    assert any(
+        obs["tool_name"] == "verify_approval_receipt" and obs["status"] == "blocked"
+        for obs in out["tool_observations"]
+    )

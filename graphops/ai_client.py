@@ -83,6 +83,11 @@ def _deterministic_response(state: dict) -> str:
         top = clauses[0] if clauses else None
         summary = top["content"][:220] if top else "Consult the policy knowledge base for thresholds."
         return f"Policy summary ({cited}): {summary}"
+    if outcome == "blocked_unverified_approval":
+        return (
+            f"Disbursement blocked at $0.00 for {order_id} because no matching tool-written "
+            f"approval receipt verified against the target payout payload. Referenced clauses: {cited}."
+        )
     if outcome == "loop_guard_escalated":
         return (
             f"Execution for {order_id} reached the graph step safety limit and transitioned to "

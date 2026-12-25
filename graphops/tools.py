@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 
 from graphops.config import AUTO_APPROVAL_LIMIT_CENTS, ORDER_ID_RE, format_cents
@@ -201,3 +202,79 @@ def build_execution_record(
         idempotency_key=idem_key,
         status="ok",
     )
+
+
+def compute_approval_payload_hash(
+    *,
+    thread_id: str,
+    order_id: str | None,
+    approved_amount_cents: int,
+    order_state_hash: str | None,
+    decision: str | None,
+    actor_id: str | None,
+    authority_policy_version: str | None,
+) -> str:
+    """Compute canonical SHA-256 digest binding a HITL approval receipt to its target payout payload."""
+    canonical = json.dumps(
+        {
+            "thread_id": str(thread_id),
+            "order_id": str(order_id).upper() if order_id else None,
+            "approved_amount_cents": int(approved_amount_cents),
+            "order_state_hash": str(order_state_hash) if order_state_hash else None,
+            "decision": str(decision) if decision else None,
+            "actor_id": str(actor_id) if actor_id else None,
+            "authority_policy_version": str(authority_policy_version)
+            if authority_policy_version
+            else None,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def build_approval_receipt_record(
+    *,
+    thread_id: str,
+    order_id: str | None,
+    approved_amount_cents: int,
+    order_state_hash: str | None,
+    decision: str,
+    actor_id: str,
+    authority_policy_version: str | None,
+) -> tuple[ToolCallRecord, str]:
+    """Create a tool-written HITL approval receipt record bound to the payout payload digest."""
+    digest = compute_approval_payload_hash(
+        thread_id=thread_id,
+        order_id=order_id,
+        approved_amount_cents=approved_amount_cents,
+        order_state_hash=order_state_hash,
+        decision=decision,
+        actor_id=actor_id,
+        authority_policy_version=authority_policy_version,
+    )
+    receipt_key = f"rcpt_{digest[:20]}"
+    record = ToolCallRecord(
+        tool_name="record_hitl_approval_receipt",
+        input_summary=(
+            f"order={order_id or 'N/A'}, amount={format_cents(approved_amount_cents)}, "
+            f"decision={decision}, actor={actor_id}"
+        ),
+        output_summary=(
+            f"Approval receipt recorded for {format_cents(approved_amount_cents)} "
+            f"(digest {digest[:12]})"
+        ),
+        data={
+            "thread_id": str(thread_id),
+            "order_id": str(order_id).upper() if order_id else None,
+            "approved_amount_cents": int(approved_amount_cents),
+            "order_state_hash": str(order_state_hash) if order_state_hash else None,
+            "decision": decision,
+            "actor_id": actor_id,
+            "authority_policy_version": authority_policy_version,
+            "payload_digest": digest,
+        },
+        idempotency_key=receipt_key,
+        status="ok",
+    )
+    return record, digest

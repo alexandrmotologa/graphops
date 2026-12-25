@@ -96,6 +96,7 @@ function statusBadgeClass(status: string | undefined): string {
       return "border-[#f59e0b]/50 bg-[#f59e0b]/15 text-[#fcd34d]";
     case "rejected":
     case "failed":
+    case "blocked_unverified_approval":
       return "border-[#f43f5e]/50 bg-[#f43f5e]/15 text-[#fda4af]";
     default:
       return "border-[#06b6d4]/40 bg-[#06b6d4]/10 text-[#67e8f9]";
@@ -790,6 +791,14 @@ export default function StudioPage() {
                   {Boolean(latestState.hitl_delegated_by) && (
                     <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 text-[#cbd5e1]">
                       Delegated by: {String(latestState.hitl_delegated_by)}
+                    </span>
+                  )}
+                  {Boolean(latestState.hitl_approval_payload_hash) && (
+                    <span
+                      title={String(latestState.hitl_approval_payload_hash)}
+                      className="nowrap-control rounded border border-[#10b981]/35 bg-[#0b1120] px-2 py-0.5 font-mono-tech text-[#a7f3d0]"
+                    >
+                      Receipt: {shortId(String(latestState.hitl_approval_payload_hash), 8)}
                     </span>
                   )}
                 </div>

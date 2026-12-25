@@ -482,6 +482,7 @@ def export_thread(
             "graph_version",
             "authority_policy_version",
             "hitl_role_cap_cents",
+            "hitl_approval_payload_hash",
         ]
     )
     for cp in detail["checkpoints"]:
@@ -513,6 +514,7 @@ def export_thread(
                 _csv_safe(s.get("graph_version") or ""),
                 _csv_safe(s.get("authority_policy_version") or ""),
                 _csv_safe("" if s.get("hitl_role_cap_cents") is None else s.get("hitl_role_cap_cents")),
+                _csv_safe(s.get("hitl_approval_payload_hash") or ""),
             ]
         )
     return Response(
