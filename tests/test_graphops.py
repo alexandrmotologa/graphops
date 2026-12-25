@@ -1799,3 +1799,184 @@ def test_fork_from_compensated_thread_clears_compensation_and_reversal_records(
         obs["tool_name"] in ("reverse_ledger_adjustment", "issue_ledger_adjustment")
         for obs in f_state["tool_observations"]
     )
+
+
+def test_resume_token_requires_hmac_when_auth_enforced_and_no_prod_demo_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "token-issuer-hmac-secret-sec"
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "tok_sec.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+        resume_hmac_secret=secret,
+        require_resume_auth=True,
+        enable_demo_scoped_tokens=True,
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    client = TestClient(fastapi_app)
+    headers = {"X-Workspace-Id": "ws_tok_sec"}
+    tid = client.post(
+        "/api/threads",
+        headers=headers,
+        json={"message": "Order #ORD-8841 arrived damaged on day 9, issue a $180 refund."},
+    ).json()["thread"]["thread_id"]
+
+    payload = {
+        "authority_role": "finance_controller",
+        "source_system": "slack_bridge",
+        "ttl_seconds": 600,
+    }
+    raw_body = json.dumps(payload).encode("utf-8")
+
+    # 1. Unauthenticated mint request must be rejected with 401
+    unauth = client.post(
+        f"/api/threads/{tid}/resume-token",
+        headers={**headers, "Content-Type": "application/json"},
+        content=raw_body,
+    )
+    assert unauth.status_code == 401
+
+    # 2. Validly HMAC-signed mint request succeeds
+    now_ts = int(time.time())
+    signed = client.post(
+        f"/api/threads/{tid}/resume-token",
+        headers={
+            **headers,
+            "Content-Type": "application/json",
+            "X-GraphOps-Timestamp": str(now_ts),
+            "X-GraphOps-Signature-256": sign_inbound_hmac(raw_body, now_ts, secret),
+        },
+        content=raw_body,
+    )
+    assert signed.status_code == 200
+    assert signed.json()["token"]
+    assert signed.json()["demo_mode"] is False
+
+    # 3. Production env must never fall back to ip_salt demo secret even if enable_demo_scoped_tokens=True
+    prod_settings = Settings(
+        env="production",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "tok_prod.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="prod-salt",
+        allowed_origins=("http://localhost:3000",),
+        resume_hmac_secret="",
+        enable_demo_scoped_tokens=True,
+    )
+    prod_engine = GraphOpsEngine(store=SqliteWalStore(prod_settings.sqlite_path), settings=prod_settings)
+    assert prod_engine._resolve_scoped_token_secret() == ("", False)
+
+
+def test_compensate_requires_finance_controller_even_when_auth_flag_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "comp_sec.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+        require_resume_auth=False,
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    ws = "ws_comp_sec"
+    auto = test_engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-9012 arrived faulty on day 5. Refund $38.50.",
+        order_id="ORD-9012",
+        requested_amount_cents=3_850,
+    )
+    tid = auto["thread"]["thread_id"]
+    client = TestClient(fastapi_app)
+    resp = client.post(
+        f"/api/threads/{tid}/compensate",
+        headers={"X-Workspace-Id": ws},
+        json={
+            "reviewer_name": "Unprivileged Caller",
+            "reason": "Attempted reversal without finance role.",
+        },
+    )
+    assert resp.status_code == 403
+    assert test_engine.get_thread_detail(ws, tid)["thread"]["outcome"] == "auto_approved"
+
+
+def test_callback_malformed_json_with_key_id_returns_401_before_400(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "cb_sec.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+        resume_keyring={
+            "key_slack_prod": {"secret": "valid-secret", "source_system": "slack_bridge"},
+        },
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    client = TestClient(fastapi_app)
+    resp = client.post(
+        "/api/threads/thr_dummy1234/resume/callback",
+        headers={
+            "X-Workspace-Id": "ws_cb_sec",
+            "Content-Type": "application/json",
+            "X-GraphOps-Key-Id": "key_slack_prod",
+            "X-GraphOps-Timestamp": str(int(time.time())),
+            "X-GraphOps-Signature-256": "sha256=" + "0" * 64,
+        },
+        content=b"{malformed-json",
+    )
+    assert resp.status_code == 401

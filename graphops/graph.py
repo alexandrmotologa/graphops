@@ -1736,15 +1736,10 @@ class GraphOpsEngine:
                 f"Thread in status='{thread.status}', outcome='{thread.outcome}' cannot be compensated."
             )
 
-        if authority_role is not None:
-            if authority_role != "finance_controller":
-                raise PermissionError(
-                    f"Authority denied: role '{authority_role}' cannot reverse completed payouts; "
-                    "'finance_controller' is required."
-                )
-        elif self.settings.require_resume_auth:
+        if authority_role != "finance_controller":
             raise PermissionError(
-                "Verified 'finance_controller' authority_role is required for payout compensation."
+                f"Authority denied: role '{authority_role}' cannot reverse completed payouts; "
+                "'finance_controller' is required."
             )
 
         rows = self.store.list_checkpoints(workspace_id, thread_id, "", limit=200)
@@ -1840,6 +1835,8 @@ class GraphOpsEngine:
     def _resolve_scoped_token_secret(self) -> tuple[str, bool]:
         if self.settings.resume_hmac_secret:
             return self.settings.resume_hmac_secret, False
+        if self.settings.env == "production":
+            return "", False
         if self.settings.enable_demo_scoped_tokens:
             demo_secret = hashlib.sha256(
                 f"graphops-demo-scoped:{self.settings.ip_salt}".encode()

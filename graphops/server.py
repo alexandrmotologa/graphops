@@ -131,7 +131,8 @@ def health() -> dict[str, Any]:
         "resume_callback_configured": bool(settings.resume_hmac_secret or settings.resume_keyring),
         "keyring_keys_count": len(settings.resume_keyring),
         "scoped_tokens_configured": bool(
-            settings.resume_hmac_secret or settings.enable_demo_scoped_tokens
+            settings.resume_hmac_secret
+            or (settings.env != "production" and settings.enable_demo_scoped_tokens)
         ),
     }
 
@@ -151,7 +152,8 @@ def get_topology() -> dict[str, Any]:
         "resume_callback_configured": bool(settings.resume_hmac_secret or settings.resume_keyring),
         "keyring_keys_count": len(settings.resume_keyring),
         "scoped_tokens_configured": bool(
-            settings.resume_hmac_secret or settings.enable_demo_scoped_tokens
+            settings.resume_hmac_secret
+            or (settings.env != "production" and settings.enable_demo_scoped_tokens)
         ),
     }
 
@@ -381,21 +383,21 @@ async def resume_thread_callback(
     try:
         parsed_json = json.loads(raw_body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        parsed_json = None
-        if not x_graphops_key_id:
-            # Verify signature first so unauthenticated garbage returns 401
-            ok, status_code, auth_err = verify_keyring_hmac(
-                key_id=x_graphops_key_id,
-                source_system=None,
-                raw_body=raw_body,
-                timestamp_header=x_graphops_timestamp,
-                signature_header=x_graphops_signature_256,
-                keyring=settings.resume_keyring,
-                fallback_secret=settings.resume_hmac_secret,
-                max_skew_sec=settings.resume_timestamp_skew_sec,
-            )
-            if not ok:
-                raise HTTPException(status_code=status_code, detail=auth_err or "Invalid callback signature.") from exc
+        # Verify signature first so unauthenticated malformed payloads always return 401/403
+        ok, status_code, auth_err = verify_keyring_hmac(
+            key_id=x_graphops_key_id,
+            source_system=None,
+            raw_body=raw_body,
+            timestamp_header=x_graphops_timestamp,
+            signature_header=x_graphops_signature_256,
+            keyring=settings.resume_keyring,
+            fallback_secret=settings.resume_hmac_secret,
+            max_skew_sec=settings.resume_timestamp_skew_sec,
+        )
+        if not ok:
+            raise HTTPException(
+                status_code=status_code, detail=auth_err or "Invalid callback signature."
+            ) from exc
         raise HTTPException(status_code=400, detail="Invalid JSON callback payload.") from exc
 
     raw_source = parsed_json.get("source_system") if isinstance(parsed_json, dict) else None
@@ -445,18 +447,69 @@ async def resume_thread_callback(
 
 
 @app.post("/api/threads/{thread_id}/resume-token")
-def create_scoped_resume_token(
+async def create_scoped_resume_token(
     thread_id: str,
-    body: CreateScopedTokenRequest,
+    request: Request,
     x_workspace_id: str | None = Header(default=None),
+    x_graphops_key_id: str | None = Header(default=None, alias="X-GraphOps-Key-Id"),
+    x_graphops_timestamp: str | None = Header(default=None, alias="X-GraphOps-Timestamp"),
+    x_graphops_signature_256: str | None = Header(default=None, alias="X-GraphOps-Signature-256"),
 ) -> dict[str, Any]:
     ws = _resolve_workspace(x_workspace_id)
     tid = _validate_thread_id(thread_id)
-    if not settings.resume_hmac_secret and not settings.enable_demo_scoped_tokens:
+    raw_body = await request.body()
+    try:
+        parsed_json = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if settings.require_resume_auth:
+            ok, status_code, auth_err = verify_keyring_hmac(
+                key_id=x_graphops_key_id,
+                source_system=None,
+                raw_body=raw_body,
+                timestamp_header=x_graphops_timestamp,
+                signature_header=x_graphops_signature_256,
+                keyring=settings.resume_keyring,
+                fallback_secret=settings.resume_hmac_secret,
+                max_skew_sec=settings.resume_timestamp_skew_sec,
+            )
+            if not ok:
+                raise HTTPException(
+                    status_code=status_code,
+                    detail=auth_err or "Invalid token issuance signature.",
+                ) from exc
+        raise HTTPException(status_code=400, detail="Invalid JSON token request payload.") from exc
+
+    if settings.require_resume_auth:
+        raw_source = parsed_json.get("source_system") if isinstance(parsed_json, dict) else None
+        ok, status_code, auth_err = verify_keyring_hmac(
+            key_id=x_graphops_key_id,
+            source_system=str(raw_source) if raw_source is not None else None,
+            raw_body=raw_body,
+            timestamp_header=x_graphops_timestamp,
+            signature_header=x_graphops_signature_256,
+            keyring=settings.resume_keyring,
+            fallback_secret=settings.resume_hmac_secret,
+            max_skew_sec=settings.resume_timestamp_skew_sec,
+        )
+        if not ok:
+            raise HTTPException(
+                status_code=status_code,
+                detail=auth_err or "Invalid token issuance signature.",
+            )
+
+    if not settings.resume_hmac_secret and (
+        settings.env == "production" or not settings.enable_demo_scoped_tokens
+    ):
         raise HTTPException(
             status_code=503,
-            detail="Scoped token endpoint is not configured (set GRAPHOPS_RESUME_HMAC_SECRET or GRAPHOPS_ENABLE_DEMO_SCOPED_TOKENS=true).",
+            detail="Scoped token endpoint is not configured (set GRAPHOPS_RESUME_HMAC_SECRET).",
         )
+
+    try:
+        body = CreateScopedTokenRequest.model_validate(parsed_json)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
     try:
         return engine.issue_thread_resume_token(
             workspace_id=ws,
@@ -483,10 +536,12 @@ def resume_thread_with_token(
 ) -> dict[str, Any]:
     ws = _resolve_workspace(x_workspace_id)
     tid = _validate_thread_id(thread_id)
-    if not settings.resume_hmac_secret and not settings.enable_demo_scoped_tokens:
+    if not settings.resume_hmac_secret and (
+        settings.env == "production" or not settings.enable_demo_scoped_tokens
+    ):
         raise HTTPException(
             status_code=503,
-            detail="Scoped token endpoint is not configured (set GRAPHOPS_RESUME_HMAC_SECRET or GRAPHOPS_ENABLE_DEMO_SCOPED_TOKENS=true).",
+            detail="Scoped token endpoint is not configured (set GRAPHOPS_RESUME_HMAC_SECRET).",
         )
     try:
         return engine.resume_with_scoped_token(
