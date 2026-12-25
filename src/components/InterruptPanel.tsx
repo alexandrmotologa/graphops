@@ -1,9 +1,27 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, Clock, Edit3, Loader2, Shield, Users, XCircle } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Copy,
+  Edit3,
+  KeyRound,
+  Loader2,
+  Shield,
+  Users,
+  XCircle,
+} from "lucide-react";
+import { createScopedResumeToken } from "@/lib/api";
 import { formatCents, formatRelativeTime, formatSlaRemaining, humanizeLabel } from "@/lib/format";
-import type { ActorType, AuthorityRole, HitlDecision, InterruptPayload } from "@/lib/types";
+import type {
+  ActorType,
+  AuthorityRole,
+  HitlDecision,
+  InterruptPayload,
+  ScopedTokenResponse,
+} from "@/lib/types";
 
 const ROLE_RANK: Record<AuthorityRole, number> = {
   external_agent: 1,
@@ -43,12 +61,50 @@ export function InterruptPanel({
   const [modifiedDollars, setModifiedDollars] = useState(defaultDollars);
   const [mode, setMode] = useState<HitlDecision>("approved");
   const [error, setError] = useState<string | null>(null);
+  const [tokenOpen, setTokenOpen] = useState(false);
+  const [issuingToken, setIssuingToken] = useState(false);
+  const [scopedToken, setScopedToken] = useState<ScopedTokenResponse | null>(null);
+  const [tokenError, setTokenError] = useState<string | null>(null);
+  const [copiedToken, setCopiedToken] = useState(false);
 
   useEffect(() => {
     setAuthorityRole(interrupt.required_authority_role ?? "ops_lead");
     setModifiedDollars(((interrupt.requested_amount_cents ?? 0) / 100).toFixed(2));
     setError(null);
+    setScopedToken(null);
+    setTokenError(null);
+    setCopiedToken(false);
   }, [checkpointId, interrupt.required_authority_role, interrupt.requested_amount_cents]);
+
+  async function handleIssueScopedToken() {
+    if (!interrupt.thread_id) return;
+    setIssuingToken(true);
+    setTokenError(null);
+    setCopiedToken(false);
+    try {
+      const issued = await createScopedResumeToken(interrupt.thread_id, {
+        authority_role: authorityRole,
+        source_system: sourceSystem,
+        ttl_seconds: 900,
+      });
+      setScopedToken(issued);
+    } catch (err) {
+      setTokenError(err instanceof Error ? err.message : "Could not issue scoped token.");
+    } finally {
+      setIssuingToken(false);
+    }
+  }
+
+  async function handleCopyToken() {
+    if (!scopedToken) return;
+    try {
+      await navigator.clipboard.writeText(scopedToken.token);
+      setCopiedToken(true);
+      setTimeout(() => setCopiedToken(false), 1800);
+    } catch {
+      setTokenError("Clipboard write blocked by browser permissions.");
+    }
+  }
 
   const reasons = interrupt.reasons ?? [];
   const cited = interrupt.cited_policies ?? [];
@@ -337,6 +393,66 @@ export function InterruptPanel({
           <span>Reject Claim</span>
         </button>
       </div>
+
+      {interrupt.thread_id && (
+        <div className="mt-3 border-t border-[#f59e0b]/25 pt-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setTokenOpen((prev) => !prev)}
+              className="nowrap-control inline-flex items-center gap-1.5 rounded border border-[#f59e0b]/40 bg-[#0b1120]/80 px-2.5 py-1 text-xs font-medium text-[#fde68a] hover:border-[#f59e0b]"
+            >
+              <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Scoped Resume Link</span>
+            </button>
+            {tokenOpen && (
+              <button
+                type="button"
+                disabled={issuingToken}
+                onClick={() => void handleIssueScopedToken()}
+                className="nowrap-control inline-flex items-center gap-1.5 rounded border border-[#06b6d4]/50 bg-[#06b6d4]/15 px-2.5 py-1 text-xs font-medium text-[#a5f3fc] hover:bg-[#06b6d4]/25 disabled:opacity-60"
+              >
+                {issuingToken && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
+                <span>Generate 15m Token</span>
+              </button>
+            )}
+          </div>
+
+          {tokenOpen && (
+            <div className="mt-2 min-w-0 space-y-2 rounded-md border border-[#273549] bg-[#0b1120]/90 p-2.5 text-[11px] text-[#cbd5e1]">
+              <p>
+                Issues a single-use HMAC-SHA256 token bound to this thread, pause checkpoint, and
+                selected role ({humanizeLabel(authorityRole)}).
+              </p>
+              {tokenError && (
+                <p role="alert" className="text-[#fecdd3]">
+                  {tokenError}
+                </p>
+              )}
+              {scopedToken && (
+                <div className="min-w-0 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono-tech text-[#a7f3d0]">
+                      {scopedToken.jti} | exp {formatRelativeTime(scopedToken.expires_at)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyToken()}
+                      className="nowrap-control inline-flex items-center gap-1 rounded border border-[#334155] bg-[#111827] px-2 py-0.5 text-[11px] text-[#f8fafc] hover:border-[#06b6d4]"
+                    >
+                      <Copy className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span>{copiedToken ? "Copied" : "Copy Token"}</span>
+                    </button>
+                  </div>
+                  <pre className="w-full max-w-full overflow-x-auto rounded border border-[#1e293b] bg-[#111827] p-2 font-mono-tech text-[10px] text-[#94a3b8]">
+                    {`POST ${scopedToken.endpoint}\n{"token":"${scopedToken.token}","decision":"approved","reviewer_name":"${reviewerName.trim() || "Ops Lead"}"}`}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </section>
   );
 }

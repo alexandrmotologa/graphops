@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -73,6 +74,8 @@ class Settings:
     resume_hmac_secret: str = ""
     require_resume_auth: bool = False
     resume_timestamp_skew_sec: int = 300
+    resume_keyring: dict[str, dict[str, str]] = field(default_factory=dict)
+    enable_demo_scoped_tokens: bool = False
 
     @property
     def use_supabase(self) -> bool:
@@ -85,6 +88,30 @@ class Settings:
     @property
     def has_llm_key(self) -> bool:
         return bool(self.gemini_api_key or self.openai_api_key)
+
+
+def _parse_resume_keyring(raw: str) -> dict[str, dict[str, str]]:
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    keyring: dict[str, dict[str, str]] = {}
+    for key_id, entry in parsed.items():
+        if not isinstance(key_id, str) or not key_id.strip():
+            continue
+        if isinstance(entry, str) and entry.strip():
+            keyring[key_id.strip()] = {"secret": entry.strip(), "source_system": ""}
+        elif isinstance(entry, dict) and str(entry.get("secret") or "").strip():
+            keyring[key_id.strip()] = {
+                "secret": str(entry["secret"]).strip(),
+                "source_system": str(entry.get("source_system") or "").strip(),
+            }
+    return keyring
 
 
 def load_settings() -> Settings:
@@ -128,6 +155,11 @@ def load_settings() -> Settings:
             30,
             int(os.getenv("GRAPHOPS_RESUME_TIMESTAMP_SKEW_SEC", "300").strip() or "300"),
         ),
+        resume_keyring=_parse_resume_keyring(os.getenv("GRAPHOPS_RESUME_KEYRING_JSON", "")),
+        enable_demo_scoped_tokens=os.getenv("GRAPHOPS_ENABLE_DEMO_SCOPED_TOKENS", "false")
+        .strip()
+        .lower()
+        in {"1", "true", "yes", "on"},
     )
 
 

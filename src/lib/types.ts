@@ -14,7 +14,11 @@ export type AuthorityRole =
   | "support_l2"
   | "ops_lead"
   | "finance_controller";
-export type AuthMethod = "hmac_sha256" | "studio_role_selector" | "legacy_unverified";
+export type AuthMethod =
+  | "hmac_sha256"
+  | "scoped_token"
+  | "studio_role_selector"
+  | "legacy_unverified";
 export type TeamQueue =
   | "support_ops"
   | "operations_leads"
@@ -182,6 +186,51 @@ export interface HealthResponse {
   authority_policy_version?: string;
   require_resume_auth?: boolean;
   resume_callback_configured?: boolean;
+  keyring_keys_count?: number;
+  scoped_tokens_configured?: boolean;
+}
+
+export interface PolicyImpactRow {
+  thread_id: string;
+  title: string;
+  order_id: string | null;
+  requested_amount_cents: number;
+  baseline_outcome: string;
+  candidate_outcome: string;
+  baseline_team: string | null;
+  candidate_team: string | null;
+  baseline_auto_limit_cents: number;
+  candidate_auto_limit_cents: number;
+  changed: boolean;
+}
+
+export interface PolicyImpactResponse {
+  policy_code: string;
+  threads_evaluated: number;
+  auto_to_hitl_count: number;
+  hitl_to_auto_count: number;
+  exposure_delta_cents: number;
+  team_shift_counts: Record<string, number>;
+  rows: PolicyImpactRow[];
+}
+
+export interface ScopedTokenResponse {
+  token: string;
+  jti: string;
+  expires_at: string;
+  demo_mode: boolean;
+  endpoint: string;
+  claims: {
+    jti: string;
+    workspace_id: string;
+    thread_id: string;
+    checkpoint_id: string;
+    authority_role: AuthorityRole;
+    source_system: string;
+    delegated_by?: string | null;
+    iat: number;
+    exp: number;
+  };
 }
 
 export interface SseEvent {

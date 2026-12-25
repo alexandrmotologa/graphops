@@ -19,7 +19,12 @@ CustomerTierType = Literal["standard", "plus", "vip", "enterprise"]
 OrderStatusType = Literal["delivered", "in_transit", "delayed", "disputed", "refunded"]
 ActorType = Literal["human_user", "external_agent", "webhook_callback"]
 AuthorityRoleType = Literal["external_agent", "support_l2", "ops_lead", "finance_controller"]
-AuthMethodType = Literal["hmac_sha256", "studio_role_selector", "legacy_unverified"]
+AuthMethodType = Literal[
+    "hmac_sha256",
+    "scoped_token",
+    "studio_role_selector",
+    "legacy_unverified",
+]
 TeamQueueType = Literal["support_ops", "operations_leads", "finance_approvals", "risk_and_legal_ops"]
 
 
@@ -129,6 +134,12 @@ class AgentState(TypedDict, total=False):
     authority_policy_version: str | None
     hitl_role_cap_cents: int | None
     hitl_policy_eval_snapshot: dict[str, Any] | None
+    resumed_via_graph_version: str | None
+    hitl_consumed_jti: str | None
+    compensated_from_cents: int | None
+    compensation_reason: str | None
+    compensated_by: str | None
+    compensated_at: str | None
     execution_mode: str
     rate_limited: bool
     next_node: str
@@ -274,6 +285,79 @@ class CreatePolicyRequest(BaseModel):
 class PolicySearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=600)
     limit: int = Field(default=5, ge=1, le=20)
+
+
+class SimulatePolicyImpactRequest(BaseModel):
+    policy_code: str = Field(min_length=3, max_length=40)
+    title: str = Field(min_length=3, max_length=160)
+    content: str = Field(min_length=10, max_length=20_000)
+    category: str = Field(default="refund", min_length=2, max_length=40)
+    policy_window_days: int = Field(default=30, ge=0, le=365)
+    auto_limit_cents: int = Field(default=5000, ge=0, le=500_000)
+    limit: int = Field(default=25, ge=1, le=50)
+
+    @field_validator("policy_code")
+    @classmethod
+    def normalize_sim_code(cls, v: str) -> str:
+        return v.strip().upper()
+
+
+class CompensateThreadRequest(BaseModel):
+    reviewer_name: str = Field(min_length=2, max_length=80)
+    reason: str = Field(min_length=5, max_length=500)
+    authority_role: AuthorityRoleType | None = None
+    actor_type: ActorType | None = None
+    actor_id: str | None = Field(default=None, max_length=80)
+    source_system: str | None = Field(default="studio_ui", max_length=40)
+    delegated_by: str | None = Field(default=None, max_length=80)
+    on_behalf_of: str | None = Field(default=None, max_length=80)
+
+    @field_validator("reviewer_name", "reason")
+    @classmethod
+    def strip_comp_fields(cls, v: str) -> str:
+        s = v.strip()
+        if len(s) < 2:
+            raise ValueError("Field must contain at least 2 characters.")
+        return s
+
+    @model_validator(mode="after")
+    def normalize_comp_delegation(self) -> CompensateThreadRequest:
+        if not self.delegated_by and self.on_behalf_of:
+            cleaned = self.on_behalf_of.strip()
+            self.delegated_by = cleaned or None
+        return self
+
+
+class CreateScopedTokenRequest(BaseModel):
+    authority_role: AuthorityRoleType | None = None
+    source_system: str = Field(default="slack_bridge", min_length=2, max_length=40)
+    ttl_seconds: int = Field(default=900, ge=60, le=86_400)
+    delegated_by: str | None = Field(default=None, max_length=80)
+    on_behalf_of: str | None = Field(default=None, max_length=80)
+
+    @model_validator(mode="after")
+    def normalize_tok_delegation(self) -> CreateScopedTokenRequest:
+        if not self.delegated_by and self.on_behalf_of:
+            cleaned = self.on_behalf_of.strip()
+            self.delegated_by = cleaned or None
+        return self
+
+
+class ScopedTokenResumeRequest(BaseModel):
+    token: str = Field(min_length=20, max_length=2048)
+    decision: HitlDecisionType
+    reviewer_name: str = Field(min_length=2, max_length=80)
+    reviewer_note: str | None = Field(default="", max_length=500)
+    modified_amount_cents: int | None = Field(default=None, ge=0, le=500_000)
+    actor_id: str | None = Field(default=None, max_length=80)
+
+    @field_validator("reviewer_name")
+    @classmethod
+    def strip_tok_reviewer(cls, v: str) -> str:
+        s = v.strip()
+        if len(s) < 2:
+            raise ValueError("Reviewer name must contain at least 2 characters.")
+        return s
 
 
 class LlmIntentResult(BaseModel):

@@ -278,3 +278,39 @@ def build_approval_receipt_record(
         status="ok",
     )
     return record, digest
+
+
+def build_compensation_record(
+    *,
+    thread_id: str,
+    order_id: str | None,
+    original_idempotency_key: str,
+    original_amount_cents: int,
+    reason: str,
+    actor_id: str,
+) -> ToolCallRecord:
+    """Create an idempotent compensating ledger reversal record for a completed payout."""
+    rev_key = f"rev_{original_idempotency_key}"
+    return ToolCallRecord(
+        tool_name="reverse_ledger_adjustment",
+        input_summary=(
+            f"order={order_id or 'N/A'}, reverse={format_cents(original_amount_cents)}, "
+            f"orig_key={original_idempotency_key}, actor={actor_id}"
+        ),
+        output_summary=(
+            f"Compensating reversal recorded for {format_cents(original_amount_cents)} "
+            f"with key {rev_key}"
+        ),
+        data={
+            "thread_id": str(thread_id),
+            "order_id": order_id,
+            "original_idempotency_key": original_idempotency_key,
+            "reversed_amount_cents": int(original_amount_cents),
+            "reversed_amount_formatted": format_cents(original_amount_cents),
+            "reason": reason,
+            "actor_id": actor_id,
+            "idempotency_key": rev_key,
+        },
+        idempotency_key=rev_key,
+        status="ok",
+    )

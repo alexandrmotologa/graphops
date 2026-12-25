@@ -8,6 +8,7 @@ import {
   GitBranch,
   Loader2,
   Play,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   Wrench,
@@ -15,11 +16,13 @@ import {
 import { DagCanvas, type NodeRuntimeStatus } from "@/components/DagCanvas";
 import { InterruptPanel } from "@/components/InterruptPanel";
 import {
+  compensateThread,
   fetchScenarios,
   fetchThreadDetail,
   fetchThreads,
   streamResumeThread,
   streamStartThread,
+  sweepSlaEscalations,
 } from "@/lib/api";
 import { formatCents, humanizeLabel, shortId } from "@/lib/format";
 import type {
@@ -98,6 +101,8 @@ function statusBadgeClass(status: string | undefined): string {
     case "failed":
     case "blocked_unverified_approval":
       return "border-[#f43f5e]/50 bg-[#f43f5e]/15 text-[#fda4af]";
+    case "compensated":
+      return "border-[#f59e0b]/45 bg-[#271d0b]/70 text-[#fde68a]";
     default:
       return "border-[#06b6d4]/40 bg-[#06b6d4]/10 text-[#67e8f9]";
   }
@@ -138,6 +143,15 @@ export default function StudioPage() {
 
   const [running, setRunning] = useState(false);
   const [resuming, setResuming] = useState(false);
+  const [queueFilter, setQueueFilter] = useState<
+    "all" | "paused" | "finance" | "ops_leads" | "support" | "sla_risk"
+  >("all");
+  const [sweeping, setSweeping] = useState(false);
+  const [compRole, setCompRole] = useState<AuthorityRole>("ops_lead");
+  const [compReviewer, setCompReviewer] = useState("Jordan Blake");
+  const [compReason, setCompReason] = useState("Duplicate settlement detected after bank reconciliation.");
+  const [compensating, setCompensating] = useState(false);
+  const [compError, setCompError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: "error" | "ok"; text: string } | null>(null);
 
   useEffect(() => {
@@ -163,7 +177,7 @@ export default function StudioPage() {
       });
 
     fetchThreads()
-      .then((list) => setRecentThreads(list.slice(0, 8)))
+      .then((list) => setRecentThreads(list.slice(0, 25)))
       .catch(() => {});
   }, []);
 
@@ -346,7 +360,7 @@ export default function StudioPage() {
         }
       );
       fetchThreads()
-        .then((list) => setRecentThreads(list.slice(0, 8)))
+        .then((list) => setRecentThreads(list.slice(0, 25)))
         .catch(() => {});
     } catch (err) {
       setNotice({
@@ -427,10 +441,59 @@ export default function StudioPage() {
         throw new Error(streamError);
       }
       fetchThreads()
-        .then((list) => setRecentThreads(list.slice(0, 8)))
+        .then((list) => setRecentThreads(list.slice(0, 25)))
         .catch(() => {});
     } finally {
       setResuming(false);
+    }
+  }
+
+  async function handleSweepSla() {
+    setSweeping(true);
+    setNotice(null);
+    try {
+      const res = await sweepSlaEscalations();
+      setNotice({
+        kind: "ok",
+        text: `SLA sweep checked ${res.checked} paused thread(s), escalated ${res.escalated_count} breach(es).`,
+      });
+      const list = await fetchThreads();
+      setRecentThreads(list.slice(0, 25));
+    } catch (err) {
+      setNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : "SLA sweep failed.",
+      });
+    } finally {
+      setSweeping(false);
+    }
+  }
+
+  async function handleCompensate(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeThread) return;
+    setCompError(null);
+    setNotice(null);
+    setCompensating(true);
+    try {
+      const updated = await compensateThread(activeThread.thread_id, {
+        reviewer_name: compReviewer.trim(),
+        reason: compReason.trim(),
+        authority_role: compRole,
+        actor_type: "human_user",
+        source_system: "studio_ui",
+      });
+      hydrateFromDetail(updated.thread, updated.checkpoints, updated.pending_interrupt);
+      setNotice({
+        kind: "ok",
+        text: `Compensating reversal recorded for ${shortId(activeThread.thread_id, 7)}. Net payout is now $0.00.`,
+      });
+      const list = await fetchThreads();
+      setRecentThreads(list.slice(0, 25));
+    } catch (err) {
+      setCompError(err instanceof Error ? err.message : "Saga reversal failed.");
+    } finally {
+      setCompensating(false);
     }
   }
 
@@ -458,6 +521,45 @@ export default function StudioPage() {
   const headCheckpointId =
     checkpoints.length > 0 ? checkpoints[checkpoints.length - 1].checkpoint_id : null;
   const latestState = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1].state : {};
+
+  const queueCounts = useMemo(() => {
+    return {
+      all: recentThreads.length,
+      paused: recentThreads.filter((t) => t.status === "interrupted").length,
+      finance: recentThreads.filter((t) => t.assigned_team === "finance_approvals").length,
+      ops_leads: recentThreads.filter((t) => t.assigned_team === "operations_leads").length,
+      support: recentThreads.filter((t) => t.assigned_team === "support_ops").length,
+      sla_risk: recentThreads.filter(
+        (t) =>
+          t.status === "interrupted" &&
+          (t.sla_status?.sla_state === "at_risk" || t.sla_status?.sla_state === "breached")
+      ).length,
+    };
+  }, [recentThreads]);
+
+  const filteredThreads = useMemo(() => {
+    return recentThreads
+      .filter((t) => {
+        if (queueFilter === "paused") return t.status === "interrupted";
+        if (queueFilter === "finance") return t.assigned_team === "finance_approvals";
+        if (queueFilter === "ops_leads") return t.assigned_team === "operations_leads";
+        if (queueFilter === "support") return t.assigned_team === "support_ops";
+        if (queueFilter === "sla_risk") {
+          return (
+            t.status === "interrupted" &&
+            (t.sla_status?.sla_state === "at_risk" || t.sla_status?.sla_state === "breached")
+          );
+        }
+        return true;
+      })
+      .slice(0, 8);
+  }, [queueFilter, recentThreads]);
+
+  const canCompensate =
+    activeThread?.status === "completed" &&
+    (activeThread.outcome === "auto_approved" ||
+      activeThread.outcome === "approved" ||
+      activeThread.outcome === "modified");
 
   return (
     <div className="space-y-5">
@@ -655,64 +757,114 @@ export default function StudioPage() {
           </form>
 
           {recentThreads.length > 0 && (
-            <section className="surface-panel rounded-lg p-4">
-              <div className="mb-2.5 flex items-center justify-between gap-2">
+            <section className="surface-panel min-w-0 rounded-lg p-4">
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                 <h2 className="font-display text-sm font-semibold text-[#f8fafc]">
                   Recent Workspace Threads
                 </h2>
-                <Link
-                  href="/checkpoints"
-                  className="nowrap-control text-xs font-medium text-[#67e8f9] hover:text-[#a5f3fc]"
-                >
-                  All threads
-                </Link>
-              </div>
-              <div className="space-y-1.5">
-                {recentThreads.map((t) => (
+                <div className="flex items-center gap-2">
                   <button
-                    key={t.thread_id}
                     type="button"
-                    onClick={() => openExistingThread(t.thread_id)}
-                    className={`flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-left transition-colors ${
-                      activeThread?.thread_id === t.thread_id
-                        ? "border-[#06b6d4]/50 bg-[#06b6d4]/10"
-                        : "border-[#1e293b] bg-[#0b1120] hover:border-[#334155]"
-                    }`}
+                    disabled={sweeping}
+                    onClick={() => void handleSweepSla()}
+                    className="nowrap-control inline-flex items-center gap-1 rounded border border-[#334155] bg-[#0b1120] px-2 py-0.5 text-[11px] font-medium text-[#cbd5e1] transition-colors hover:border-[#06b6d4] hover:text-[#f8fafc] disabled:opacity-60"
                   >
-                    <div className="min-w-0">
-                      <p className="truncate text-xs font-medium text-[#f8fafc]">
-                        {t.title}
-                      </p>
-                      <p className="font-mono-tech text-[11px] text-[#94a3b8]">
-                        {shortId(t.thread_id, 7)}
-                        {t.order_id ? ` | ${t.order_id}` : ""}
-                        {t.status === "interrupted" && t.assigned_team
-                          ? ` | ${humanizeLabel(t.assigned_team)}`
-                          : ""}
-                      </p>
-                    </div>
-                    <div className="flex shrink-0 flex-col items-end gap-1">
-                      <span
-                        className={`nowrap-control rounded border px-1.5 py-0.5 text-[10px] font-medium ${statusBadgeClass(
-                          t.status
-                        )}`}
-                      >
-                        {humanizeLabel(t.status)}
-                      </span>
-                      {t.status === "interrupted" &&
-                        t.sla_status?.sla_state &&
-                        ["on_time", "at_risk", "breached"].includes(t.sla_status.sla_state) && (
-                          <span
-                            className={`nowrap-control rounded border px-1.5 py-0.5 text-[10px] font-medium ${slaBadgeClass(
-                              t.sla_status.sla_state
-                            )}`}
-                          >
-                            SLA {humanizeLabel(t.sla_status.sla_state)}
-                          </span>
-                        )}
-                    </div>
+                    <RefreshCw
+                      className={`h-3 w-3 ${sweeping ? "animate-spin" : ""}`}
+                      aria-hidden="true"
+                    />
+                    <span>Sweep SLA</span>
                   </button>
-                ))}
+                  <Link
+                    href="/checkpoints"
+                    className="nowrap-control text-xs font-medium text-[#67e8f9] hover:text-[#a5f3fc]"
+                  >
+                    All threads
+                  </Link>
+                </div>
+              </div>
+
+              <div className="mb-2.5 flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { key: "all", label: `All (${queueCounts.all})` },
+                    { key: "paused", label: `Paused (${queueCounts.paused})` },
+                    { key: "finance", label: `Finance (${queueCounts.finance})` },
+                    { key: "ops_leads", label: `Ops Leads (${queueCounts.ops_leads})` },
+                    { key: "support", label: `Support (${queueCounts.support})` },
+                    { key: "sla_risk", label: `SLA At Risk (${queueCounts.sla_risk})` },
+                  ] as const
+                ).map((chip) => {
+                  const active = queueFilter === chip.key;
+                  return (
+                    <button
+                      key={chip.key}
+                      type="button"
+                      onClick={() => setQueueFilter(chip.key)}
+                      className={`nowrap-control rounded border px-2 py-0.5 font-mono-tech text-[10px] font-medium transition-colors ${
+                        active
+                          ? "border-[#06b6d4]/60 bg-[#06b6d4]/15 text-[#f8fafc]"
+                          : "border-[#273549] bg-[#0b1120] text-[#94a3b8] hover:border-[#475569] hover:text-[#cbd5e1]"
+                      }`}
+                    >
+                      {chip.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="space-y-1.5">
+                {filteredThreads.length === 0 ? (
+                  <p className="rounded-md border border-dashed border-[#273549] bg-[#0b1120] px-3 py-3 text-center text-xs text-[#94a3b8]">
+                    No threads match this queue filter.
+                  </p>
+                ) : (
+                  filteredThreads.map((t) => (
+                    <button
+                      key={t.thread_id}
+                      type="button"
+                      onClick={() => openExistingThread(t.thread_id)}
+                      className={`flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-left transition-colors ${
+                        activeThread?.thread_id === t.thread_id
+                          ? "border-[#06b6d4]/50 bg-[#06b6d4]/10"
+                          : "border-[#1e293b] bg-[#0b1120] hover:border-[#334155]"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-medium text-[#f8fafc]">
+                          {t.title}
+                        </p>
+                        <p className="font-mono-tech text-[11px] text-[#94a3b8]">
+                          {shortId(t.thread_id, 7)}
+                          {t.order_id ? ` | ${t.order_id}` : ""}
+                          {t.status === "interrupted" && t.assigned_team
+                            ? ` | ${humanizeLabel(t.assigned_team)}`
+                            : ""}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 flex-col items-end gap-1">
+                        <span
+                          className={`nowrap-control rounded border px-1.5 py-0.5 text-[10px] font-medium ${statusBadgeClass(
+                            t.outcome === "compensated" ? "compensated" : t.status
+                          )}`}
+                        >
+                          {humanizeLabel(t.outcome === "compensated" ? "compensated" : t.status)}
+                        </span>
+                        {t.status === "interrupted" &&
+                          t.sla_status?.sla_state &&
+                          ["on_time", "at_risk", "breached"].includes(t.sla_status.sla_state) && (
+                            <span
+                              className={`nowrap-control rounded border px-1.5 py-0.5 text-[10px] font-medium ${slaBadgeClass(
+                                t.sla_status.sla_state
+                              )}`}
+                            >
+                              SLA {humanizeLabel(t.sla_status.sla_state)}
+                            </span>
+                          )}
+                      </div>
+                    </button>
+                  ))
+                )}
               </div>
             </section>
           )}
@@ -801,7 +953,80 @@ export default function StudioPage() {
                       Receipt: {shortId(String(latestState.hitl_approval_payload_hash), 8)}
                     </span>
                   )}
+                  {typeof latestState.compensated_from_cents === "number" && (
+                    <span className="nowrap-control rounded border border-[#f59e0b]/45 bg-[#271d0b]/70 px-2 py-0.5 font-mono-tech text-[#fde68a]">
+                      Reversed: {formatCents(latestState.compensated_from_cents)}
+                    </span>
+                  )}
                 </div>
+              )}
+
+              {canCompensate && (
+                <form
+                  onSubmit={handleCompensate}
+                  className="mt-3 space-y-2.5 rounded-md border border-[#f59e0b]/35 bg-[#0b1120]/85 p-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-display text-xs font-semibold text-[#fde68a]">
+                      Saga Reversal (Finance Controller)
+                    </h3>
+                    <span className="nowrap-control font-mono-tech text-[11px] text-[#94a3b8]">
+                      Net payout: {formatCents(Number(latestState.approved_amount_cents ?? 0))}
+                    </span>
+                  </div>
+                  <div className="grid min-w-0 gap-2 sm:grid-cols-2">
+                    <label className="block min-w-0 text-[11px] text-[#cbd5e1]">
+                      <span className="mb-1 block font-medium">Authority role</span>
+                      <select
+                        value={compRole}
+                        onChange={(e) => {
+                          setCompRole(e.target.value as AuthorityRole);
+                          setCompError(null);
+                        }}
+                        className="w-full min-w-0 rounded border border-[#334155] bg-[#111827] px-2 py-1 text-xs text-[#f8fafc] focus:border-[#06b6d4] focus:outline-none"
+                      >
+                        <option value="ops_lead">Ops Lead (tests 403 block)</option>
+                        <option value="finance_controller">Finance Controller (authorized)</option>
+                      </select>
+                    </label>
+                    <label className="block min-w-0 text-[11px] text-[#cbd5e1]">
+                      <span className="mb-1 block font-medium">Operator name</span>
+                      <input
+                        type="text"
+                        value={compReviewer}
+                        onChange={(e) => setCompReviewer(e.target.value)}
+                        maxLength={80}
+                        className="w-full min-w-0 rounded border border-[#334155] bg-[#111827] px-2 py-1 text-xs text-[#f8fafc] focus:border-[#06b6d4] focus:outline-none"
+                      />
+                    </label>
+                  </div>
+                  <label className="block min-w-0 text-[11px] text-[#cbd5e1]">
+                    <span className="mb-1 block font-medium">Reversal rationale</span>
+                    <input
+                      type="text"
+                      minLength={5}
+                      maxLength={500}
+                      value={compReason}
+                      onChange={(e) => setCompReason(e.target.value)}
+                      className="w-full min-w-0 rounded border border-[#334155] bg-[#111827] px-2 py-1 text-xs text-[#f8fafc] focus:border-[#06b6d4] focus:outline-none"
+                    />
+                  </label>
+                  {compError && (
+                    <p role="alert" className="text-xs text-[#fecdd3]">
+                      {compError}
+                    </p>
+                  )}
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={compensating}
+                      className="nowrap-control inline-flex items-center gap-1.5 rounded border border-[#f59e0b]/60 bg-[#f59e0b]/20 px-3 py-1 text-xs font-semibold text-[#fde68a] transition-colors hover:bg-[#f59e0b]/30 disabled:opacity-60"
+                    >
+                      {compensating && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                      <span>Reverse Payout</span>
+                    </button>
+                  </div>
+                </form>
               )}
             </section>
           )}

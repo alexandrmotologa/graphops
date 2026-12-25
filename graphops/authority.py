@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
+import secrets
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -19,7 +21,7 @@ from graphops.state import (
     TeamQueueType,
 )
 
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 AUTHORITY_POLICY_VERSION = "auth-policy-2026-12-v1"
 
 AUTHORITY_RANK: dict[AuthorityRoleType, int] = {
@@ -57,6 +59,12 @@ _LATEST_OPTIONAL_DEFAULTS: dict[str, Any] = {
     "authority_policy_version": None,
     "hitl_role_cap_cents": None,
     "hitl_policy_eval_snapshot": None,
+    "resumed_via_graph_version": None,
+    "hitl_consumed_jti": None,
+    "compensated_from_cents": None,
+    "compensation_reason": None,
+    "compensated_by": None,
+    "compensated_at": None,
 }
 
 
@@ -273,6 +281,146 @@ def verify_inbound_hmac(
     if not hmac.compare_digest(expected, provided):
         return False, "Invalid HMAC-SHA256 callback signature."
     return True, None
+
+
+def verify_keyring_hmac(
+    *,
+    key_id: str | None,
+    source_system: str | None,
+    raw_body: bytes,
+    timestamp_header: str | None,
+    signature_header: str | None,
+    keyring: dict[str, dict[str, str]],
+    fallback_secret: str,
+    max_skew_sec: int = 300,
+    now_ts: int | None = None,
+) -> tuple[bool, int, str | None]:
+    """Verify HMAC signature using per-key-id keyring with optional bound source_system check."""
+    cleaned_key_id = (key_id or "").strip()
+    if not cleaned_key_id:
+        ok, err = verify_inbound_hmac(
+            raw_body=raw_body,
+            timestamp_header=timestamp_header,
+            signature_header=signature_header,
+            secret=fallback_secret,
+            max_skew_sec=max_skew_sec,
+            now_ts=now_ts,
+        )
+        return (True, 200, None) if ok else (False, 401, err)
+
+    entry = keyring.get(cleaned_key_id)
+    if not entry or not entry.get("secret"):
+        return False, 401, f"Unknown or unconfigured X-GraphOps-Key-Id '{cleaned_key_id}'."
+
+    ok, err = verify_inbound_hmac(
+        raw_body=raw_body,
+        timestamp_header=timestamp_header,
+        signature_header=signature_header,
+        secret=entry["secret"],
+        max_skew_sec=max_skew_sec,
+        now_ts=now_ts,
+    )
+    if not ok:
+        return False, 401, err
+
+    bound_source = str(entry.get("source_system") or "").strip()
+    if bound_source and bound_source != str(source_system or "").strip():
+        return (
+            False,
+            403,
+            f"Key '{cleaned_key_id}' is bound to source_system '{bound_source}', "
+            f"cannot authorize '{source_system}'.",
+        )
+    return True, 200, None
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    padding = "=" * ((4 - len(text) % 4) % 4)
+    return base64.urlsafe_b64decode((text + padding).encode("ascii"))
+
+
+def issue_scoped_resume_token(
+    *,
+    workspace_id: str,
+    thread_id: str,
+    checkpoint_id: str,
+    authority_role: AuthorityRoleType,
+    source_system: str,
+    secret: str,
+    ttl_seconds: int = 900,
+    delegated_by: str | None = None,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Issue a compact stateless HMAC-SHA256 single-use approval token bound to one pause checkpoint."""
+    now = int(time.time()) if now_ts is None else int(now_ts)
+    ttl = max(60, min(int(ttl_seconds), 86_400))
+    jti = f"jti_{secrets.token_hex(12)}"
+    claims: dict[str, Any] = {
+        "jti": jti,
+        "workspace_id": workspace_id,
+        "thread_id": thread_id,
+        "checkpoint_id": checkpoint_id,
+        "authority_role": authority_role,
+        "source_system": source_system,
+        "delegated_by": delegated_by,
+        "iat": now,
+        "exp": now + ttl,
+    }
+    payload_bytes = json.dumps(claims, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded_payload = _b64url_encode(payload_bytes)
+    sig_hex = hmac.new(
+        secret.encode("utf-8"), encoded_payload.encode("ascii"), hashlib.sha256
+    ).hexdigest()
+    token = f"{encoded_payload}.{sig_hex}"
+    return {
+        "token": token,
+        "jti": jti,
+        "expires_at": datetime.fromtimestamp(claims["exp"], tz=UTC).isoformat(),
+        "claims": claims,
+    }
+
+
+def verify_scoped_resume_token(
+    token: str,
+    *,
+    workspace_id: str,
+    thread_id: str,
+    secret: str,
+    now_ts: int | None = None,
+) -> tuple[bool, dict[str, Any] | None, str | None]:
+    """Verify signature, expiration, workspace scope, and thread scope of a scoped resume token."""
+    if not secret:
+        return False, None, "Scoped token signing secret is not configured."
+    parts = token.strip().split(".")
+    if len(parts) != 2:
+        return False, None, "Malformed scoped resume token."
+    encoded_payload, provided_sig = parts
+    expected_sig = hmac.new(
+        secret.encode("utf-8"), encoded_payload.encode("ascii"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(expected_sig, provided_sig):
+        return False, None, "Invalid scoped resume token signature."
+    try:
+        claims = json.loads(_b64url_decode(encoded_payload).decode("utf-8"))
+    except Exception:
+        return False, None, "Unreadable scoped resume token payload."
+    if not isinstance(claims, dict):
+        return False, None, "Invalid scoped resume token claims."
+
+    now = int(time.time()) if now_ts is None else int(now_ts)
+    if int(claims.get("exp") or 0) < now:
+        return False, None, "Scoped resume token has expired."
+    if claims.get("workspace_id") != workspace_id:
+        return False, None, "Scoped resume token workspace mismatch."
+    if claims.get("thread_id") != thread_id:
+        return False, None, "Scoped resume token thread mismatch."
+    if not claims.get("checkpoint_id") or not claims.get("jti"):
+        return False, None, "Scoped resume token missing required bindings."
+    return True, claims, None
 
 
 def compute_order_state_hash(order: OrderRecord | dict[str, Any] | None) -> str:

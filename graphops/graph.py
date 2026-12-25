@@ -24,8 +24,10 @@ from graphops.authority import (
     compute_order_state_hash,
     compute_sla_status,
     evaluate_resume_authority,
+    issue_scoped_resume_token,
     resolve_pause_routing,
     upcast_checkpoint_state,
+    verify_scoped_resume_token,
 )
 from graphops.checkpointer import GraphOpsCheckpointSaver, compute_state_deltas
 from graphops.config import (
@@ -48,15 +50,18 @@ from graphops.state import (
     CustomerTierType,
     HitlDecisionType,
     OrderRecord,
+    SimulatePolicyImpactRequest,
     ThreadSummary,
     ToolCallRecord,
 )
 from graphops.store import GraphOpsStore
 from graphops.tools import (
     build_approval_receipt_record,
+    build_compensation_record,
     build_execution_record,
     classify_intent_deterministic,
     compute_approval_payload_hash,
+    compute_idempotency_key,
     evaluate_policy_guard,
     extract_amount_cents,
     extract_order_id,
@@ -134,6 +139,10 @@ def _extract_interrupt_dict(raw_interrupt: Any) -> dict[str, Any]:
     return val if isinstance(val, dict) else {"value": val}
 
 
+class TokenAuthError(Exception):
+    """Raised when a scoped single-use approval token fails signature, expiry, or scope validation."""
+
+
 class GraphOpsEngine:
     """Orchestrates the compiled LangGraph StateGraph with persistence and SSE streaming."""
 
@@ -142,6 +151,11 @@ class GraphOpsEngine:
         self.settings = settings
         self.checkpointer = GraphOpsCheckpointSaver(store)
         self.graph = self._compile_graph()
+        self._graph_builders: dict[str, Any] = {GRAPH_TOPOLOGY_VERSION: self.graph}
+
+    def register_graph_version(self, version_id: str, compiled_graph: Any) -> None:
+        """Register a compatible compiled graph builder for blue/green draining."""
+        self._graph_builders[str(version_id)] = compiled_graph
 
     def _compile_graph(self):
         builder = StateGraph(AgentState)
@@ -400,6 +414,8 @@ class GraphOpsEngine:
             authority_policy_version = decision_data.get("authority_policy_version")
             role_cap_cents = decision_data.get("role_cap_cents")
             policy_eval_snapshot = decision_data.get("policy_eval_snapshot")
+            resumed_via_graph_version = decision_data.get("resumed_via_graph_version")
+            consumed_jti = decision_data.get("consumed_jti")
             requested = int(state.get("requested_amount_cents") or 0)
             approved = requested
             if decision == "modified":
@@ -447,6 +463,10 @@ class GraphOpsEngine:
                 "hitl_policy_eval_snapshot": dict(policy_eval_snapshot)
                 if isinstance(policy_eval_snapshot, dict)
                 else None,
+                "resumed_via_graph_version": str(resumed_via_graph_version)
+                if resumed_via_graph_version
+                else None,
+                "hitl_consumed_jti": str(consumed_jti)[:80] if consumed_jti else None,
                 "tool_observations": observations,
                 "approved_amount_cents": approved,
                 "next_node": "reject_case" if decision == "rejected" else "execute",
@@ -762,12 +782,14 @@ class GraphOpsEngine:
         parent_checkpoint_id: str | None = None,
         fork_from_node: str | None = None,
         client_ip: str = "127.0.0.1",
+        compiled_graph: Any = None,
     ) -> Iterator[dict[str, Any]]:
         cfg = self._config(workspace_id, thread_id, client_ip=client_ip)
         pending_interrupt: dict[str, Any] | None = None
         t_node = time.perf_counter()
+        active_graph = compiled_graph if compiled_graph is not None else self.graph
 
-        for update in self.graph.stream(graph_input, cfg, stream_mode="updates"):
+        for update in active_graph.stream(graph_input, cfg, stream_mode="updates"):
             elapsed_ms = max(1, int((time.perf_counter() - t_node) * 1000))
             if "__interrupt__" in update:
                 raw_list = update["__interrupt__"]
@@ -940,6 +962,7 @@ class GraphOpsEngine:
         source_system: str = "studio_ui",
         auth_method: AuthMethodType | None = None,
         delegated_by: str | None = None,
+        consumed_jti: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         self.store.ensure_workspace(workspace_id)
         thread = self.store.get_thread(workspace_id, thread_id)
@@ -957,11 +980,17 @@ class GraphOpsEngine:
 
         state_json = upcast_checkpoint_state(head_cp.get("state_json") or {})
         paused_graph_version = state_json.get("graph_version")
-        if paused_graph_version and paused_graph_version != GRAPH_TOPOLOGY_VERSION:
-            raise RuntimeError(
-                f"Workflow topology changed ({paused_graph_version} -> {GRAPH_TOPOLOGY_VERSION}) "
-                "while thread was paused. Fork from an upstream checkpoint to replay on the active graph."
-            )
+        if not paused_graph_version or paused_graph_version == GRAPH_TOPOLOGY_VERSION:
+            target_graph = self.graph
+            resumed_via = paused_graph_version or GRAPH_TOPOLOGY_VERSION
+        else:
+            target_graph = self._graph_builders.get(str(paused_graph_version))
+            if target_graph is None:
+                raise RuntimeError(
+                    f"Workflow topology changed ({paused_graph_version} -> {GRAPH_TOPOLOGY_VERSION}) "
+                    "while thread was paused. Fork from an upstream checkpoint to replay on the active graph."
+                )
+            resumed_via = str(paused_graph_version)
 
         requested = int(state_json.get("requested_amount_cents") or 0)
         order_snap = state_json.get("order_snapshot") or {}
@@ -1059,6 +1088,8 @@ class GraphOpsEngine:
             "authority_policy_version": AUTHORITY_POLICY_VERSION,
             "role_cap_cents": ROLE_MAX_PAYOUT_CENTS[effective_role],
             "policy_eval_snapshot": eval_snapshot,
+            "resumed_via_graph_version": resumed_via,
+            "consumed_jti": consumed_jti,
         }
         try:
             yield from self._stream_graph_execution(
@@ -1072,6 +1103,7 @@ class GraphOpsEngine:
                 parent_checkpoint_id=thread.parent_checkpoint_id,
                 fork_from_node=thread.fork_from_node,
                 client_ip=client_ip,
+                compiled_graph=target_graph,
             )
         except Exception:
             # Restore interrupted status so operators can retry after a transient failure
@@ -1170,6 +1202,7 @@ class GraphOpsEngine:
         target_state = upcast_checkpoint_state(target_row.get("state_json") or {})
         execution_tool_names = {
             "issue_ledger_adjustment",
+            "reverse_ledger_adjustment",
             "record_claim_denial",
             "record_hitl_approval_receipt",
             "verify_approval_receipt",
@@ -1195,6 +1228,12 @@ class GraphOpsEngine:
             "authority_policy_version": None,
             "hitl_role_cap_cents": None,
             "hitl_policy_eval_snapshot": None,
+            "resumed_via_graph_version": None,
+            "hitl_consumed_jti": None,
+            "compensated_from_cents": None,
+            "compensation_reason": None,
+            "compensated_by": None,
+            "compensated_at": None,
             "assigned_team": None,
             "required_authority_role": None,
             "sla_due_at": None,
@@ -1475,6 +1514,7 @@ class GraphOpsEngine:
         source_system: str = "studio_ui",
         auth_method: AuthMethodType | None = None,
         delegated_by: str | None = None,
+        consumed_jti: str | None = None,
     ) -> dict[str, Any]:
         events = list(
             self.resume_thread_stream(
@@ -1492,9 +1532,415 @@ class GraphOpsEngine:
                 source_system=source_system,
                 auth_method=auth_method,
                 delegated_by=delegated_by,
+                consumed_jti=consumed_jti,
             )
         )
         return events[-1]["data"]
+
+    def simulate_policy_impact(
+        self,
+        workspace_id: str,
+        candidate: SimulatePolicyImpactRequest,
+    ) -> dict[str, Any]:
+        """Replay recent workspace threads in memory against a candidate policy edit (non-mutating)."""
+        self.store.ensure_workspace(workspace_id)
+        threads = self.store.list_threads(workspace_id, limit=candidate.limit)
+        candidate_clause = {
+            "policy_code": candidate.policy_code.upper(),
+            "title": candidate.title,
+            "content": candidate.content,
+            "category": candidate.category.strip().lower(),
+            "policy_window_days": candidate.policy_window_days,
+            "auto_limit_cents": candidate.auto_limit_cents,
+        }
+
+        auto_to_hitl = 0
+        hitl_to_auto = 0
+        exposure_delta_cents = 0
+        team_shift_counts: dict[str, int] = {}
+        rows_out: list[dict[str, Any]] = []
+
+        for t in threads:
+            if t.status == "running":
+                continue
+            cps = self.store.list_checkpoints(workspace_id, t.thread_id, "", limit=200)
+            if not cps:
+                continue
+            s = upcast_checkpoint_state(cps[-1].get("state_json") or {})
+            intent = s.get("intent")
+            if not intent:
+                continue
+            msg_text = str(s.get("user_message") or t.initial_message or "")
+            requested = int(s.get("requested_amount_cents") or 0)
+            snap = s.get("order_snapshot")
+            order = OrderRecord(**snap) if isinstance(snap, dict) else None
+            effective_tier = s.get("customer_tier_override") or (
+                order.customer_tier if order else None
+            )
+            override_note = s.get("policy_override_note")
+            base_clauses = list(s.get("retrieved_clauses") or [])
+            top_cosine = float(base_clauses[0].get("cosine_score", 0.0)) if base_clauses else 0.0
+            neg_detected = has_negative_amount(msg_text)
+
+            base_win, base_lim = resolve_effective_policy_bounds(
+                intent=intent,
+                user_message=msg_text,
+                clauses=base_clauses,
+                prior_refunds_90d=order.prior_refunds_90d if order else 0,
+            )
+            base_hitl, _, _ = evaluate_policy_guard(
+                intent=intent,
+                requested_amount_cents=requested,
+                order=order,
+                effective_tier=effective_tier,
+                policy_window_days=base_win,
+                top_cosine_score=top_cosine,
+                auto_limit_cents=base_lim,
+                policy_override_note=override_note,
+                negative_amount_detected=neg_detected,
+            )
+            base_outcome = (
+                "policy_info"
+                if (intent == "general_policy" and requested == 0 and not neg_detected)
+                else ("hitl_pause" if base_hitl else "auto_approved")
+            )
+            base_team = (
+                resolve_pause_routing(
+                    effective_tier=effective_tier,
+                    order_status=order.status if order else None,
+                    prior_refunds_90d=order.prior_refunds_90d if order else 0,
+                    requested_amount_cents=requested,
+                    intent=intent,
+                    delivered_days_ago=order.delivered_days_ago if order else None,
+                    policy_window_days=base_win,
+                    top_cosine_score=top_cosine,
+                    negative_amount_detected=neg_detected,
+                )["assigned_team"]
+                if base_outcome == "hitl_pause"
+                else None
+            )
+
+            cand_clauses: list[dict[str, Any]] = []
+            replaced = False
+            for c in base_clauses:
+                if str(c.get("policy_code") or "").upper() == candidate_clause["policy_code"]:
+                    cand_clauses.append({**c, **candidate_clause})
+                    replaced = True
+                else:
+                    cand_clauses.append(c)
+            if not replaced:
+                cand_clauses.append(candidate_clause)
+
+            cand_win, cand_lim = resolve_effective_policy_bounds(
+                intent=intent,
+                user_message=msg_text,
+                clauses=cand_clauses,
+                prior_refunds_90d=order.prior_refunds_90d if order else 0,
+            )
+            cand_hitl, _, _ = evaluate_policy_guard(
+                intent=intent,
+                requested_amount_cents=requested,
+                order=order,
+                effective_tier=effective_tier,
+                policy_window_days=cand_win,
+                top_cosine_score=top_cosine,
+                auto_limit_cents=cand_lim,
+                policy_override_note=override_note,
+                negative_amount_detected=neg_detected,
+            )
+            cand_outcome = (
+                "policy_info"
+                if (intent == "general_policy" and requested == 0 and not neg_detected)
+                else ("hitl_pause" if cand_hitl else "auto_approved")
+            )
+            cand_team = (
+                resolve_pause_routing(
+                    effective_tier=effective_tier,
+                    order_status=order.status if order else None,
+                    prior_refunds_90d=order.prior_refunds_90d if order else 0,
+                    requested_amount_cents=requested,
+                    intent=intent,
+                    delivered_days_ago=order.delivered_days_ago if order else None,
+                    policy_window_days=cand_win,
+                    top_cosine_score=top_cosine,
+                    negative_amount_detected=neg_detected,
+                )["assigned_team"]
+                if cand_outcome == "hitl_pause"
+                else None
+            )
+
+            if base_outcome == "auto_approved" and cand_outcome == "hitl_pause":
+                auto_to_hitl += 1
+                exposure_delta_cents -= requested
+            elif base_outcome == "hitl_pause" and cand_outcome == "auto_approved":
+                hitl_to_auto += 1
+                exposure_delta_cents += requested
+
+            if base_team != cand_team:
+                if base_team:
+                    team_shift_counts[base_team] = team_shift_counts.get(base_team, 0) - 1
+                if cand_team:
+                    team_shift_counts[cand_team] = team_shift_counts.get(cand_team, 0) + 1
+
+            rows_out.append(
+                {
+                    "thread_id": t.thread_id,
+                    "title": t.title,
+                    "order_id": s.get("order_id"),
+                    "requested_amount_cents": requested,
+                    "baseline_outcome": base_outcome,
+                    "candidate_outcome": cand_outcome,
+                    "baseline_team": base_team,
+                    "candidate_team": cand_team,
+                    "baseline_auto_limit_cents": base_lim,
+                    "candidate_auto_limit_cents": cand_lim,
+                    "changed": (base_outcome != cand_outcome or base_team != cand_team),
+                }
+            )
+
+        clean_shifts = {k: v for k, v in team_shift_counts.items() if v != 0}
+        return {
+            "policy_code": candidate_clause["policy_code"],
+            "threads_evaluated": len(rows_out),
+            "auto_to_hitl_count": auto_to_hitl,
+            "hitl_to_auto_count": hitl_to_auto,
+            "exposure_delta_cents": exposure_delta_cents,
+            "team_shift_counts": clean_shifts,
+            "rows": rows_out,
+        }
+
+    def compensate_thread(
+        self,
+        workspace_id: str,
+        thread_id: str,
+        *,
+        reviewer_name: str,
+        reason: str,
+        authority_role: AuthorityRoleType | None = None,
+        actor_type: ActorType = "human_user",
+        actor_id: str | None = None,
+        source_system: str = "studio_ui",
+        delegated_by: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute an idempotent compensating Saga reversal on a completed payout thread."""
+        self.store.ensure_workspace(workspace_id)
+        thread = self.store.get_thread(workspace_id, thread_id)
+        if not thread:
+            raise LookupError("Thread not found.")
+        if thread.status != "completed" or thread.outcome not in (
+            "auto_approved",
+            "approved",
+            "modified",
+        ):
+            raise RuntimeError(
+                f"Thread in status='{thread.status}', outcome='{thread.outcome}' cannot be compensated."
+            )
+
+        if authority_role is not None:
+            if authority_role != "finance_controller":
+                raise PermissionError(
+                    f"Authority denied: role '{authority_role}' cannot reverse completed payouts; "
+                    "'finance_controller' is required."
+                )
+        elif self.settings.require_resume_auth:
+            raise PermissionError(
+                "Verified 'finance_controller' authority_role is required for payout compensation."
+            )
+
+        rows = self.store.list_checkpoints(workspace_id, thread_id, "", limit=200)
+        if not rows:
+            raise RuntimeError("Thread has no persisted checkpoints.")
+        last = rows[-1]
+        state_json = upcast_checkpoint_state(last.get("state_json") or {})
+        observations = list(state_json.get("tool_observations") or [])
+
+        orig_rec = next(
+            (
+                obs
+                for obs in reversed(observations)
+                if isinstance(obs, dict) and obs.get("tool_name") == "issue_ledger_adjustment"
+            ),
+            None,
+        )
+        orig_amount = int(
+            (orig_rec.get("data") or {}).get("amount_cents")
+            if isinstance(orig_rec, dict)
+            else state_json.get("approved_amount_cents") or 0
+        )
+        orig_key = str(
+            (orig_rec.get("idempotency_key") if isinstance(orig_rec, dict) else None)
+            or compute_idempotency_key(thread_id, state_json.get("order_id"), orig_amount)
+        )
+        resolved_actor_id = (actor_id or reviewer_name).strip()[:80]
+        comp_rec = build_compensation_record(
+            thread_id=thread_id,
+            order_id=state_json.get("order_id"),
+            original_idempotency_key=orig_key,
+            original_amount_cents=orig_amount,
+            reason=reason.strip(),
+            actor_id=resolved_actor_id,
+        )
+        if any(obs.get("idempotency_key") == comp_rec.idempotency_key for obs in observations if isinstance(obs, dict)):
+            raise RuntimeError("Payout has already been compensated.")
+        observations.append(comp_rec.model_dump())
+
+        now_iso = datetime.now(UTC).isoformat()
+        order_id = state_json.get("order_id") or "unspecified order"
+        summary_text = (
+            f"Payout for {order_id} ({format_cents(orig_amount)}) was reversed by {reviewer_name.strip()}. "
+            f"Net disbursed balance is now $0.00. Reason: {reason.strip()}"
+        )
+        updated_state = {
+            **state_json,
+            "schema_version": CURRENT_SCHEMA_VERSION,
+            "approved_amount_cents": 0,
+            "compensated_from_cents": orig_amount,
+            "compensation_reason": reason.strip(),
+            "compensated_by": reviewer_name.strip()[:80],
+            "compensated_at": now_iso,
+            "tool_observations": observations,
+            "outcome": "compensated",
+            "last_node": "compensate",
+            "final_response": summary_text,
+            "step_count": int(state_json.get("step_count") or len(rows)) + 1,
+            "visited_nodes": list(state_json.get("visited_nodes") or []) + ["compensate"],
+        }
+        if delegated_by:
+            updated_state["hitl_delegated_by"] = delegated_by.strip()[:80]
+
+        comp_cp_id = f"cp_comp_{uuid.uuid4().hex[:16]}"
+        self.store.put_checkpoint(
+            workspace_id=workspace_id,
+            thread_id=thread_id,
+            checkpoint_ns=str(last.get("checkpoint_ns") or ""),
+            checkpoint_id=comp_cp_id,
+            parent_checkpoint_id=str(last["checkpoint_id"]),
+            node_name="compensate",
+            step_index=int(last["step_index"]) + 1,
+            checkpoint_type=str(last["checkpoint_type"]),
+            checkpoint_b64=str(last["checkpoint_b64"]),
+            metadata_type=str(last["metadata_type"]),
+            metadata_b64=str(last["metadata_b64"]),
+            state_json=updated_state,
+            pending_interrupt=None,
+            duration_ms=1,
+        )
+        updated_thread = thread.model_copy(
+            update={
+                "status": "completed",
+                "outcome": "compensated",
+                "current_node": "compensate",
+                "step_count": updated_state["step_count"],
+                "final_response": summary_text,
+            }
+        )
+        self.store.upsert_thread(workspace_id, updated_thread)
+        return self.get_thread_detail(workspace_id, thread_id)
+
+    def _resolve_scoped_token_secret(self) -> tuple[str, bool]:
+        if self.settings.resume_hmac_secret:
+            return self.settings.resume_hmac_secret, False
+        if self.settings.enable_demo_scoped_tokens:
+            demo_secret = hashlib.sha256(
+                f"graphops-demo-scoped:{self.settings.ip_salt}".encode()
+            ).hexdigest()
+            return demo_secret, True
+        return "", False
+
+    def issue_thread_resume_token(
+        self,
+        workspace_id: str,
+        thread_id: str,
+        *,
+        authority_role: AuthorityRoleType | None = None,
+        source_system: str = "slack_bridge",
+        ttl_seconds: int = 900,
+        delegated_by: str | None = None,
+    ) -> dict[str, Any]:
+        secret, is_demo = self._resolve_scoped_token_secret()
+        if not secret:
+            raise RuntimeError(
+                "Scoped token signing is not configured (set GRAPHOPS_RESUME_HMAC_SECRET "
+                "or GRAPHOPS_ENABLE_DEMO_SCOPED_TOKENS=true)."
+            )
+        self.store.ensure_workspace(workspace_id)
+        thread = self.store.get_thread(workspace_id, thread_id)
+        if not thread:
+            raise LookupError("Thread not found.")
+        if thread.status != "interrupted":
+            raise RuntimeError(f"Thread is in status '{thread.status}' and cannot receive a resume token.")
+
+        rows = self.store.list_checkpoints(workspace_id, thread_id, "", limit=200)
+        if not rows:
+            raise RuntimeError("Thread has no persisted checkpoints.")
+        head_cp = rows[-1]
+        state_json = upcast_checkpoint_state(head_cp.get("state_json") or {})
+        effective_role: AuthorityRoleType = (
+            authority_role
+            or state_json.get("required_authority_role")
+            or "ops_lead"
+        )
+        issued = issue_scoped_resume_token(
+            workspace_id=workspace_id,
+            thread_id=thread_id,
+            checkpoint_id=str(head_cp["checkpoint_id"]),
+            authority_role=effective_role,
+            source_system=source_system.strip()[:40],
+            secret=secret,
+            ttl_seconds=ttl_seconds,
+            delegated_by=delegated_by,
+        )
+        return {
+            **issued,
+            "demo_mode": is_demo,
+            "endpoint": f"/api/threads/{thread_id}/resume/token",
+        }
+
+    def resume_with_scoped_token(
+        self,
+        workspace_id: str,
+        thread_id: str,
+        *,
+        token: str,
+        decision: HitlDecisionType,
+        reviewer_name: str,
+        reviewer_note: str = "",
+        modified_amount_cents: int | None = None,
+        actor_id: str | None = None,
+        client_ip: str = "127.0.0.1",
+    ) -> dict[str, Any]:
+        secret, _ = self._resolve_scoped_token_secret()
+        if not secret:
+            raise RuntimeError(
+                "Scoped token signing is not configured (set GRAPHOPS_RESUME_HMAC_SECRET "
+                "or GRAPHOPS_ENABLE_DEMO_SCOPED_TOKENS=true)."
+            )
+        ok, claims, err = verify_scoped_resume_token(
+            token,
+            workspace_id=workspace_id,
+            thread_id=thread_id,
+            secret=secret,
+        )
+        if not ok or not claims:
+            raise TokenAuthError(err or "Invalid scoped resume token.")
+
+        return self.resume_thread_sync(
+            workspace_id=workspace_id,
+            thread_id=thread_id,
+            decision=decision,
+            reviewer_name=reviewer_name,
+            reviewer_note=reviewer_note,
+            modified_amount_cents=modified_amount_cents,
+            expected_checkpoint_id=str(claims["checkpoint_id"]),
+            client_ip=client_ip,
+            actor_type="webhook_callback",
+            actor_id=(actor_id or f"token:{claims['jti'][:12]}"),
+            authority_role=claims["authority_role"],
+            source_system=str(claims.get("source_system") or "scoped_token"),
+            auth_method="scoped_token",
+            delegated_by=claims.get("delegated_by"),
+            consumed_jti=str(claims["jti"]),
+        )
 
 
 def format_sse_event(event: str, data: dict[str, Any]) -> str:

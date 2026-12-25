@@ -1327,3 +1327,475 @@ def test_auto_approved_cannot_bypass_effective_auto_limit_in_execute_node(
         obs["tool_name"] == "verify_approval_receipt" and obs["status"] == "blocked"
         for obs in out["tool_observations"]
     )
+
+
+def test_policy_blast_radius_simulation_is_non_mutating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "sim_v14.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    ws = "ws_sim_v14"
+    auto = test_engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-9012 arrived faulty on day 5. Refund $38.50.",
+        order_id="ORD-9012",
+        requested_amount_cents=3_850,
+    )
+    tid = auto["thread"]["thread_id"]
+    assert auto["thread"]["outcome"] == "auto_approved"
+
+    client = TestClient(fastapi_app)
+    resp = client.post(
+        "/api/policies/simulate-impact",
+        headers={"X-Workspace-Id": ws},
+        json={
+            "policy_code": "POL-REF-02",
+            "title": "Tighter Automated Refund Cap",
+            "content": "Lower standard auto-approval limit from $50.00 to $25.00.",
+            "category": "refund",
+            "policy_window_days": 30,
+            "auto_limit_cents": 2_500,
+            "limit": 25,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["threads_evaluated"] == 1
+    assert data["auto_to_hitl_count"] == 1
+    assert data["hitl_to_auto_count"] == 0
+    assert data["exposure_delta_cents"] == -3_850
+    assert data["rows"][0]["baseline_outcome"] == "auto_approved"
+    assert data["rows"][0]["candidate_outcome"] == "hitl_pause"
+
+    # Stored thread must remain completely untouched
+    stored_after = test_engine.get_thread_detail(ws, tid)
+    assert stored_after["thread"]["outcome"] == "auto_approved"
+    assert stored_after["latest_state"]["approved_amount_cents"] == 3_850
+
+
+def test_compensate_completed_thread_requires_finance_and_prevents_double_reversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "comp_v14.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    ws = "ws_comp_v14"
+    paused = test_engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid = paused["thread"]["thread_id"]
+    completed = test_engine.resume_thread_sync(
+        workspace_id=ws,
+        thread_id=tid,
+        decision="approved",
+        reviewer_name="Ops Lead",
+        authority_role="ops_lead",
+    )
+    assert completed["thread"]["outcome"] == "approved"
+
+    client = TestClient(fastapi_app)
+    headers = {"X-Workspace-Id": ws}
+
+    # ops_lead must receive 403
+    denied = client.post(
+        f"/api/threads/{tid}/compensate",
+        headers=headers,
+        json={
+            "reviewer_name": "Ops Lead",
+            "reason": "Duplicate bank settlement detected.",
+            "authority_role": "ops_lead",
+        },
+    )
+    assert denied.status_code == 403
+
+    # finance_controller succeeds
+    ok = client.post(
+        f"/api/threads/{tid}/compensate",
+        headers=headers,
+        json={
+            "reviewer_name": "Finance Controller",
+            "reason": "Duplicate bank settlement detected.",
+            "authority_role": "finance_controller",
+        },
+    )
+    assert ok.status_code == 200
+    detail = ok.json()
+    assert detail["thread"]["outcome"] == "compensated"
+    assert detail["latest_state"]["approved_amount_cents"] == 0
+    assert detail["latest_state"]["compensated_from_cents"] == 18_000
+    assert any(
+        obs["tool_name"] == "reverse_ledger_adjustment"
+        for obs in detail["latest_state"]["tool_observations"]
+    )
+
+    # Double reversal must fail with 409 Conflict
+    second = client.post(
+        f"/api/threads/{tid}/compensate",
+        headers=headers,
+        json={
+            "reviewer_name": "Finance Controller",
+            "reason": "Retry reversal attempt.",
+            "authority_role": "finance_controller",
+        },
+    )
+    assert second.status_code == 409
+
+
+def test_blue_green_registered_graph_version_drains_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "bg_v14.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    compat_graph = test_engine._compile_graph()
+    test_engine.register_graph_version("graph-v1-compat-001", compat_graph)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    ws = "ws_bg_v14"
+    paused = test_engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid = paused["thread"]["thread_id"]
+    head = test_store.list_checkpoints(ws, tid, "", limit=200)[-1]
+    test_store.put_checkpoint(
+        workspace_id=ws,
+        thread_id=tid,
+        checkpoint_ns=str(head["checkpoint_ns"] or ""),
+        checkpoint_id=str(head["checkpoint_id"]),
+        parent_checkpoint_id=head["parent_checkpoint_id"],
+        node_name=str(head["node_name"]),
+        step_index=int(head["step_index"]),
+        checkpoint_type=str(head["checkpoint_type"]),
+        checkpoint_b64=str(head["checkpoint_b64"]),
+        metadata_type=str(head["metadata_type"]),
+        metadata_b64=str(head["metadata_b64"]),
+        state_json={**head["state_json"], "graph_version": "graph-v1-compat-001"},
+        pending_interrupt=head["pending_interrupt"],
+        duration_ms=int(head["duration_ms"] or 0),
+    )
+
+    resumed = test_engine.resume_thread_sync(
+        workspace_id=ws,
+        thread_id=tid,
+        decision="approved",
+        reviewer_name="Ops Lead",
+        authority_role="ops_lead",
+    )
+    assert resumed["thread"]["status"] == "completed"
+    assert resumed["checkpoints"][-1]["state"]["resumed_via_graph_version"] == "graph-v1-compat-001"
+
+
+def test_keyring_hmac_validates_key_id_and_bound_source_system(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slack_secret = "slack-keyring-secret-v14"
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "kr_v14.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+        resume_keyring={
+            "key_slack_prod": {"secret": slack_secret, "source_system": "slack_bridge"},
+        },
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    client = TestClient(fastapi_app)
+    headers = {"X-Workspace-Id": "ws_kr_v14"}
+    paused = client.post(
+        "/api/threads",
+        headers=headers,
+        json={"message": "Order #ORD-8841 arrived damaged on day 9, issue a $180 refund."},
+    )
+    tid = paused.json()["thread"]["thread_id"]
+    now_ts = int(time.time())
+
+    base_payload = {
+        "decision": "approved",
+        "reviewer_name": "Slack Approver",
+        "actor_type": "webhook_callback",
+        "actor_id": "slack:U12345",
+        "authority_role": "ops_lead",
+        "source_system": "slack_bridge",
+    }
+    raw_ok = json.dumps(base_payload).encode("utf-8")
+
+    # 1. Unknown key_id -> 401
+    unknown = client.post(
+        f"/api/threads/{tid}/resume/callback",
+        headers={
+            **headers,
+            "Content-Type": "application/json",
+            "X-GraphOps-Key-Id": "key_unknown",
+            "X-GraphOps-Timestamp": str(now_ts),
+            "X-GraphOps-Signature-256": sign_inbound_hmac(raw_ok, now_ts, slack_secret),
+        },
+        content=raw_ok,
+    )
+    assert unknown.status_code == 401
+
+    # 2. Valid key_id with mismatched source_system -> 403
+    wrong_src = json.dumps({**base_payload, "source_system": "n8n_workflow"}).encode("utf-8")
+    mismatch = client.post(
+        f"/api/threads/{tid}/resume/callback",
+        headers={
+            **headers,
+            "Content-Type": "application/json",
+            "X-GraphOps-Key-Id": "key_slack_prod",
+            "X-GraphOps-Timestamp": str(now_ts),
+            "X-GraphOps-Signature-256": sign_inbound_hmac(wrong_src, now_ts, slack_secret),
+        },
+        content=wrong_src,
+    )
+    assert mismatch.status_code == 403
+
+    # 3. Valid key_id + matching source_system -> 200
+    ok = client.post(
+        f"/api/threads/{tid}/resume/callback",
+        headers={
+            **headers,
+            "Content-Type": "application/json",
+            "X-GraphOps-Key-Id": "key_slack_prod",
+            "X-GraphOps-Timestamp": str(now_ts),
+            "X-GraphOps-Signature-256": sign_inbound_hmac(raw_ok, now_ts, slack_secret),
+        },
+        content=raw_ok,
+    )
+    assert ok.status_code == 200
+    assert ok.json()["thread"]["outcome"] == "approved"
+
+
+def test_scoped_single_use_resume_token_blocks_replay_and_cross_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "tok_v14.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+        resume_hmac_secret="scoped-token-test-secret-v14",
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    client = TestClient(fastapi_app)
+    headers = {"X-Workspace-Id": "ws_tok_v14"}
+    t1 = client.post(
+        "/api/threads",
+        headers=headers,
+        json={"message": "Order #ORD-8841 arrived damaged on day 9, issue a $180 refund."},
+    ).json()["thread"]["thread_id"]
+    t2 = client.post(
+        "/api/threads",
+        headers=headers,
+        json={"message": "Order #ORD-8841 arrived damaged on day 9, issue a $180 refund."},
+    ).json()["thread"]["thread_id"]
+
+    issued = client.post(
+        f"/api/threads/{t1}/resume-token",
+        headers=headers,
+        json={"authority_role": "ops_lead", "source_system": "slack_bridge", "ttl_seconds": 600},
+    )
+    assert issued.status_code == 200
+    tok = issued.json()["token"]
+    jti = issued.json()["jti"]
+
+    # Cross-thread reuse must fail with 401
+    cross = client.post(
+        f"/api/threads/{t2}/resume/token",
+        headers=headers,
+        json={"token": tok, "decision": "approved", "reviewer_name": "Slack Ops"},
+    )
+    assert cross.status_code == 401
+
+    # First consumption succeeds
+    ok = client.post(
+        f"/api/threads/{t1}/resume/token",
+        headers=headers,
+        json={"token": tok, "decision": "approved", "reviewer_name": "Slack Ops"},
+    )
+    assert ok.status_code == 200
+    final_state = ok.json()["checkpoints"][-1]["state"]
+    assert final_state["hitl_auth_method"] == "scoped_token"
+    assert final_state["hitl_consumed_jti"] == jti
+
+    # Replay must fail with 409 Conflict
+    replay = client.post(
+        f"/api/threads/{t1}/resume/token",
+        headers=headers,
+        json={"token": tok, "decision": "approved", "reviewer_name": "Slack Ops"},
+    )
+    assert replay.status_code == 409
+
+
+def test_list_threads_exposes_team_and_sla_status_for_queue_filtering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "list_v14.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    client = TestClient(fastapi_app)
+    headers = {"X-Workspace-Id": "ws_list_v14"}
+    client.post(
+        "/api/threads",
+        headers=headers,
+        json={"message": "Order #ORD-8841 arrived damaged on day 9, issue a $180 refund."},
+    )
+    listing = client.get("/api/threads", headers=headers)
+    assert listing.status_code == 200
+    threads = listing.json()["threads"]
+    assert len(threads) == 1
+    assert threads[0]["assigned_team"] == "operations_leads"
+    assert threads[0]["required_authority_role"] == "ops_lead"
+    assert threads[0]["sla_due_at"] is not None
+    assert threads[0]["sla_status"]["sla_state"] in ("on_time", "at_risk", "breached")
+
+
+def test_fork_from_compensated_thread_clears_compensation_and_reversal_records(
+    tmp_path: Path,
+) -> None:
+    engine = _make_engine(tmp_path)
+    ws = "ws_fork_comp_v14"
+    paused = engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    parent_tid = paused["thread"]["thread_id"]
+    engine.resume_thread_sync(
+        workspace_id=ws,
+        thread_id=parent_tid,
+        decision="approved",
+        reviewer_name="Ops Lead",
+        authority_role="ops_lead",
+    )
+    comp = engine.compensate_thread(
+        workspace_id=ws,
+        thread_id=parent_tid,
+        reviewer_name="Finance Controller",
+        reason="Chargeback settled externally.",
+        authority_role="finance_controller",
+    )
+    assert comp["thread"]["outcome"] == "compensated"
+    comp_cp = comp["checkpoints"][-1]
+    assert comp_cp["node_name"] == "compensate"
+
+    forked = engine.fork_thread(
+        workspace_id=ws,
+        source_thread_id=parent_tid,
+        checkpoint_id=comp_cp["checkpoint_id"],
+        title="Fork From Compensated",
+    )
+    assert forked["thread"]["status"] == "interrupted"
+    f_state = forked["checkpoints"][-1]["state"]
+    assert f_state.get("compensated_from_cents") is None
+    assert f_state.get("compensation_reason") is None
+    assert f_state.get("compensated_by") is None
+    assert f_state.get("compensated_at") is None
+    assert not any(
+        obs["tool_name"] in ("reverse_ledger_adjustment", "issue_ledger_adjustment")
+        for obs in f_state["tool_observations"]
+    )

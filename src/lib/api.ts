@@ -5,8 +5,10 @@ import type {
   HitlDecision,
   OrderRecord,
   PolicyCitation,
+  PolicyImpactResponse,
   PolicyRecord,
   ScenarioPreset,
+  ScopedTokenResponse,
   SseEvent,
   ThreadDetailResponse,
   ThreadSummary,
@@ -270,6 +272,80 @@ export async function sweepSlaEscalations(): Promise<{
   const res = await fetch("/api/threads/sweep-sla", {
     method: "POST",
     headers: buildHeaders(),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return res.json();
+}
+
+export async function simulatePolicyImpact(payload: {
+  policy_code: string;
+  title: string;
+  content: string;
+  category: string;
+  policy_window_days: number;
+  auto_limit_cents: number;
+  limit?: number;
+}): Promise<PolicyImpactResponse> {
+  const res = await fetch("/api/policies/simulate-impact", {
+    method: "POST",
+    headers: buildHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return res.json();
+}
+
+export async function compensateThread(
+  threadId: string,
+  payload: {
+    reviewer_name: string;
+    reason: string;
+    authority_role: AuthorityRole;
+    actor_type?: ActorType;
+    source_system?: string;
+  }
+): Promise<ThreadDetailResponse> {
+  const res = await fetch(`/api/threads/${encodeURIComponent(threadId)}/compensate`, {
+    method: "POST",
+    headers: buildHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return res.json();
+}
+
+export async function createScopedResumeToken(
+  threadId: string,
+  payload: {
+    authority_role?: AuthorityRole;
+    source_system?: string;
+    ttl_seconds?: number;
+    delegated_by?: string;
+  }
+): Promise<ScopedTokenResponse> {
+  const res = await fetch(`/api/threads/${encodeURIComponent(threadId)}/resume-token`, {
+    method: "POST",
+    headers: buildHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return res.json();
+}
+
+export async function resumeWithScopedToken(
+  threadId: string,
+  payload: {
+    token: string;
+    decision: HitlDecision;
+    reviewer_name: string;
+    reviewer_note?: string;
+    modified_amount_cents?: number | null;
+  }
+): Promise<ThreadDetailResponse> {
+  const res = await fetch(`/api/threads/${encodeURIComponent(threadId)}/resume/token`, {
+    method: "POST",
+    headers: buildHeaders(),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) throw new Error(await parseError(res));
   return res.json();

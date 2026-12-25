@@ -16,7 +16,7 @@ from pydantic import ValidationError
 from graphops.authority import (
     AUTHORITY_POLICY_VERSION,
     CURRENT_SCHEMA_VERSION,
-    verify_inbound_hmac,
+    verify_keyring_hmac,
 )
 from graphops.config import (
     AUTO_APPROVAL_LIMIT_CENTS,
@@ -33,17 +33,22 @@ from graphops.graph import (
     GRAPH_NODES,
     GRAPH_TOPOLOGY_VERSION,
     GraphOpsEngine,
+    TokenAuthError,
     format_sse_event,
 )
 from graphops.rag import retrieve_policy_clauses
 from graphops.seed import SCENARIO_PRESETS
 from graphops.state import (
+    CompensateThreadRequest,
     CreatePolicyRequest,
+    CreateScopedTokenRequest,
     ForkThreadRequest,
     PolicySearchRequest,
     ResumeThreadRequest,
     RunThreadRequest,
+    ScopedTokenResumeRequest,
     SignedResumeCallbackRequest,
+    SimulatePolicyImpactRequest,
 )
 from graphops.store import build_store
 
@@ -65,6 +70,7 @@ app.add_middleware(
     allow_headers=[
         "Content-Type",
         "X-Workspace-Id",
+        "X-GraphOps-Key-Id",
         "X-GraphOps-Timestamp",
         "X-GraphOps-Signature-256",
     ],
@@ -122,7 +128,11 @@ def health() -> dict[str, Any]:
         "graph_topology_version": GRAPH_TOPOLOGY_VERSION,
         "authority_policy_version": AUTHORITY_POLICY_VERSION,
         "require_resume_auth": settings.require_resume_auth,
-        "resume_callback_configured": bool(settings.resume_hmac_secret),
+        "resume_callback_configured": bool(settings.resume_hmac_secret or settings.resume_keyring),
+        "keyring_keys_count": len(settings.resume_keyring),
+        "scoped_tokens_configured": bool(
+            settings.resume_hmac_secret or settings.enable_demo_scoped_tokens
+        ),
     }
 
 
@@ -138,7 +148,11 @@ def get_topology() -> dict[str, Any]:
         "graph_topology_version": GRAPH_TOPOLOGY_VERSION,
         "authority_policy_version": AUTHORITY_POLICY_VERSION,
         "require_resume_auth": settings.require_resume_auth,
-        "resume_callback_configured": bool(settings.resume_hmac_secret),
+        "resume_callback_configured": bool(settings.resume_hmac_secret or settings.resume_keyring),
+        "keyring_keys_count": len(settings.resume_keyring),
+        "scoped_tokens_configured": bool(
+            settings.resume_hmac_secret or settings.enable_demo_scoped_tokens
+        ),
     }
 
 
@@ -352,32 +366,54 @@ async def resume_thread_callback(
     thread_id: str,
     request: Request,
     x_workspace_id: str | None = Header(default=None),
+    x_graphops_key_id: str | None = Header(default=None, alias="X-GraphOps-Key-Id"),
     x_graphops_timestamp: str | None = Header(default=None, alias="X-GraphOps-Timestamp"),
     x_graphops_signature_256: str | None = Header(default=None, alias="X-GraphOps-Signature-256"),
 ) -> dict[str, Any]:
     ws = _resolve_workspace(x_workspace_id)
     tid = _validate_thread_id(thread_id)
-    if not settings.resume_hmac_secret:
+    if not settings.resume_hmac_secret and not settings.resume_keyring:
         raise HTTPException(
             status_code=503,
-            detail="Signed callback endpoint is not configured (GRAPHOPS_RESUME_HMAC_SECRET is unset).",
+            detail="Signed callback endpoint is not configured (GRAPHOPS_RESUME_HMAC_SECRET or GRAPHOPS_RESUME_KEYRING_JSON is unset).",
         )
     raw_body = await request.body()
-    ok, auth_err = verify_inbound_hmac(
+    try:
+        parsed_json = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed_json = None
+        if not x_graphops_key_id:
+            # Verify signature first so unauthenticated garbage returns 401
+            ok, status_code, auth_err = verify_keyring_hmac(
+                key_id=x_graphops_key_id,
+                source_system=None,
+                raw_body=raw_body,
+                timestamp_header=x_graphops_timestamp,
+                signature_header=x_graphops_signature_256,
+                keyring=settings.resume_keyring,
+                fallback_secret=settings.resume_hmac_secret,
+                max_skew_sec=settings.resume_timestamp_skew_sec,
+            )
+            if not ok:
+                raise HTTPException(status_code=status_code, detail=auth_err or "Invalid callback signature.") from exc
+        raise HTTPException(status_code=400, detail="Invalid JSON callback payload.") from exc
+
+    raw_source = parsed_json.get("source_system") if isinstance(parsed_json, dict) else None
+    ok, status_code, auth_err = verify_keyring_hmac(
+        key_id=x_graphops_key_id,
+        source_system=str(raw_source) if raw_source is not None else None,
         raw_body=raw_body,
         timestamp_header=x_graphops_timestamp,
         signature_header=x_graphops_signature_256,
-        secret=settings.resume_hmac_secret,
+        keyring=settings.resume_keyring,
+        fallback_secret=settings.resume_hmac_secret,
         max_skew_sec=settings.resume_timestamp_skew_sec,
     )
     if not ok:
-        raise HTTPException(status_code=401, detail=auth_err or "Invalid callback signature.")
+        raise HTTPException(status_code=status_code, detail=auth_err or "Invalid callback signature.")
 
     try:
-        parsed_json = json.loads(raw_body.decode("utf-8"))
         body = SignedResumeCallbackRequest.model_validate(parsed_json)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=400, detail="Invalid JSON callback payload.") from exc
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
@@ -396,6 +432,104 @@ async def resume_thread_callback(
             authority_role=body.authority_role,
             source_system=body.source_system,
             auth_method="hmac_sha256",
+            delegated_by=body.delegated_by or body.on_behalf_of,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/threads/{thread_id}/resume-token")
+def create_scoped_resume_token(
+    thread_id: str,
+    body: CreateScopedTokenRequest,
+    x_workspace_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    ws = _resolve_workspace(x_workspace_id)
+    tid = _validate_thread_id(thread_id)
+    if not settings.resume_hmac_secret and not settings.enable_demo_scoped_tokens:
+        raise HTTPException(
+            status_code=503,
+            detail="Scoped token endpoint is not configured (set GRAPHOPS_RESUME_HMAC_SECRET or GRAPHOPS_ENABLE_DEMO_SCOPED_TOKENS=true).",
+        )
+    try:
+        return engine.issue_thread_resume_token(
+            workspace_id=ws,
+            thread_id=tid,
+            authority_role=body.authority_role,
+            source_system=body.source_system,
+            ttl_seconds=body.ttl_seconds,
+            delegated_by=body.delegated_by or body.on_behalf_of,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/threads/{thread_id}/resume/token")
+def resume_thread_with_token(
+    thread_id: str,
+    body: ScopedTokenResumeRequest,
+    request: Request,
+    x_workspace_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    ws = _resolve_workspace(x_workspace_id)
+    tid = _validate_thread_id(thread_id)
+    if not settings.resume_hmac_secret and not settings.enable_demo_scoped_tokens:
+        raise HTTPException(
+            status_code=503,
+            detail="Scoped token endpoint is not configured (set GRAPHOPS_RESUME_HMAC_SECRET or GRAPHOPS_ENABLE_DEMO_SCOPED_TOKENS=true).",
+        )
+    try:
+        return engine.resume_with_scoped_token(
+            workspace_id=ws,
+            thread_id=tid,
+            token=body.token,
+            decision=body.decision,
+            reviewer_name=body.reviewer_name,
+            reviewer_note=body.reviewer_note or "",
+            modified_amount_cents=body.modified_amount_cents,
+            actor_id=body.actor_id,
+            client_ip=_client_ip(request),
+        )
+    except TokenAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/threads/{thread_id}/compensate")
+def compensate_thread(
+    thread_id: str,
+    body: CompensateThreadRequest,
+    x_workspace_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    ws = _resolve_workspace(x_workspace_id)
+    tid = _validate_thread_id(thread_id)
+    try:
+        return engine.compensate_thread(
+            workspace_id=ws,
+            thread_id=tid,
+            reviewer_name=body.reviewer_name,
+            reason=body.reason,
+            authority_role=body.authority_role,
+            actor_type=body.actor_type or "human_user",
+            actor_id=body.actor_id,
+            source_system=(body.source_system or "studio_ui").strip()[:40],
             delegated_by=body.delegated_by or body.on_behalf_of,
         )
     except LookupError as exc:
@@ -483,6 +617,10 @@ def export_thread(
             "authority_policy_version",
             "hitl_role_cap_cents",
             "hitl_approval_payload_hash",
+            "resumed_via_graph_version",
+            "hitl_consumed_jti",
+            "compensated_from_cents",
+            "compensation_reason",
         ]
     )
     for cp in detail["checkpoints"]:
@@ -515,6 +653,10 @@ def export_thread(
                 _csv_safe(s.get("authority_policy_version") or ""),
                 _csv_safe("" if s.get("hitl_role_cap_cents") is None else s.get("hitl_role_cap_cents")),
                 _csv_safe(s.get("hitl_approval_payload_hash") or ""),
+                _csv_safe(s.get("resumed_via_graph_version") or ""),
+                _csv_safe(s.get("hitl_consumed_jti") or ""),
+                _csv_safe("" if s.get("compensated_from_cents") is None else s.get("compensated_from_cents")),
+                _csv_safe(s.get("compensation_reason") or ""),
             ]
         )
     return Response(
@@ -587,6 +729,20 @@ def search_policies(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"query": body.query, "rrf_k": RRF_K, "hits": [h.model_dump() for h in hits]}
+
+
+@app.post("/api/policies/simulate-impact")
+def simulate_policy_impact(
+    body: SimulatePolicyImpactRequest,
+    x_workspace_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    ws = _resolve_workspace(x_workspace_id)
+    if not POLICY_CODE_RE.match(body.policy_code):
+        raise HTTPException(
+            status_code=400,
+            detail="Policy code must be 3-40 uppercase alphanumeric, underscore, or hyphen characters.",
+        )
+    return engine.simulate_policy_impact(ws, body)
 
 
 @app.get("/api/orders")

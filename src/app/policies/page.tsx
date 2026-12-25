@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import {
+  Activity,
   CheckCircle2,
   Loader2,
   Plus,
@@ -16,9 +17,10 @@ import {
   fetchOrders,
   fetchPolicies,
   searchPolicies,
+  simulatePolicyImpact,
 } from "@/lib/api";
-import { formatCents, humanizeLabel } from "@/lib/format";
-import type { OrderRecord, PolicyCitation, PolicyRecord } from "@/lib/types";
+import { formatCents, humanizeLabel, shortId } from "@/lib/format";
+import type { OrderRecord, PolicyCitation, PolicyImpactResponse, PolicyRecord } from "@/lib/types";
 
 export default function PoliciesPage() {
   const [policies, setPolicies] = useState<PolicyRecord[]>([]);
@@ -36,6 +38,8 @@ export default function PoliciesPage() {
   const [autoLimitDollars, setAutoLimitDollars] = useState("50");
   const [content, setContent] = useState("");
   const [saving, setSaving] = useState(false);
+  const [simulating, setSimulating] = useState(false);
+  const [impact, setImpact] = useState<PolicyImpactResponse | null>(null);
   const [notice, setNotice] = useState<{ kind: "error" | "ok"; text: string } | null>(null);
 
   async function refreshAll() {
@@ -120,6 +124,57 @@ export default function PoliciesPage() {
         kind: "error",
         text: err instanceof Error ? err.message : "Failed to delete policy.",
       });
+    }
+  }
+
+  function loadPolicyForOverride(p: PolicyRecord) {
+    setCode(p.policy_code);
+    setTitle(p.title);
+    setCategory(p.category);
+    setWindowDays(String(p.policy_window_days));
+    setAutoLimitDollars((p.auto_limit_cents / 100).toFixed(2));
+    setContent(p.content);
+    setImpact(null);
+    setNotice({
+      kind: "ok",
+      text: `Loaded ${p.policy_code} into the editor. Adjust limits and click Simulate Blast Radius.`,
+    });
+  }
+
+  async function handleSimulateImpact() {
+    setNotice(null);
+    if (code.trim().length < 3 || title.trim().length < 3 || content.trim().length < 10) {
+      setNotice({
+        kind: "error",
+        text: "Fill policy code, title, and content (or click Test Override on an existing policy) before simulating.",
+      });
+      return;
+    }
+    setSimulating(true);
+    try {
+      const limitCents = Math.max(0, Math.round(Number(autoLimitDollars || "0") * 100));
+      const days = Math.max(0, Math.round(Number(windowDays || "30")));
+      const result = await simulatePolicyImpact({
+        policy_code: code.trim().toUpperCase(),
+        title: title.trim(),
+        category,
+        policy_window_days: days,
+        auto_limit_cents: limitCents,
+        content: content.trim(),
+        limit: 25,
+      });
+      setImpact(result);
+      setNotice({
+        kind: "ok",
+        text: `Simulated ${result.policy_code} across ${result.threads_evaluated} workspace thread(s) with zero writes.`,
+      });
+    } catch (err) {
+      setNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Impact simulation failed.",
+      });
+    } finally {
+      setSimulating(false);
     }
   }
 
@@ -219,9 +274,9 @@ export default function PoliciesPage() {
         )}
       </section>
 
-      <div className="grid gap-5 lg:grid-cols-12">
+      <div className="grid min-w-0 gap-5 lg:grid-cols-12">
         {/* Policies table */}
-        <section className="surface-panel rounded-lg p-4 lg:col-span-7">
+        <section className="surface-panel min-w-0 rounded-lg p-4 lg:col-span-7">
           <h2 className="mb-3 font-display text-base font-semibold text-[#f8fafc]">
             Indexed Policy Clauses ({policies.length})
           </h2>
@@ -244,10 +299,17 @@ export default function PoliciesPage() {
                       </span>
                       <span className="truncate font-semibold text-[#f8fafc]">{p.title}</span>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="nowrap-control font-mono-tech text-[11px] text-[#94a3b8]">
                         {p.policy_window_days}d | {formatCents(p.auto_limit_cents)}
                       </span>
+                      <button
+                        type="button"
+                        onClick={() => loadPolicyForOverride(p)}
+                        className="nowrap-control rounded border border-[#334155] bg-[#111827] px-2 py-0.5 text-[11px] font-medium text-[#cbd5e1] hover:border-[#06b6d4] hover:text-[#f8fafc]"
+                      >
+                        Test Override<span className="sr-only"> {p.policy_code}</span>
+                      </button>
                       {!p.is_seeded && (
                         <button
                           type="button"
@@ -268,7 +330,7 @@ export default function PoliciesPage() {
         </section>
 
         {/* Add policy form */}
-        <form onSubmit={handleCreatePolicy} className="no-print surface-panel h-fit rounded-lg p-4 lg:col-span-5">
+        <form onSubmit={handleCreatePolicy} className="no-print surface-panel h-fit min-w-0 rounded-lg p-4 lg:col-span-5">
           <h2 className="mb-3 font-display text-base font-semibold text-[#f8fafc]">
             Add Custom Policy Clause
           </h2>
@@ -355,28 +417,124 @@ export default function PoliciesPage() {
               />
             </label>
 
-            <button
-              type="submit"
-              disabled={saving}
-              className="nowrap-control inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#06b6d4] px-4 py-2 text-sm font-semibold text-[#042f2e] hover:bg-[#22d3ee] disabled:opacity-60"
-            >
-              {saving ? (
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <Plus className="h-4 w-4" aria-hidden="true" />
-              )}
-              <span>Index Policy</span>
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={simulating}
+                onClick={() => void handleSimulateImpact()}
+                className="nowrap-control inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-[#06b6d4]/55 bg-[#06b6d4]/15 px-3 py-2 text-sm font-semibold text-[#a5f3fc] hover:bg-[#06b6d4]/25 disabled:opacity-60"
+              >
+                {simulating ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Activity className="h-4 w-4" aria-hidden="true" />
+                )}
+                <span>Simulate Blast Radius</span>
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="nowrap-control inline-flex flex-1 items-center justify-center gap-1.5 rounded-md bg-[#06b6d4] px-3 py-2 text-sm font-semibold text-[#042f2e] hover:bg-[#22d3ee] disabled:opacity-60"
+              >
+                {saving ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                )}
+                <span>Index Policy</span>
+              </button>
+            </div>
           </div>
         </form>
       </div>
 
+      {impact && (
+        <section className="surface-panel min-w-0 rounded-lg p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display text-base font-semibold text-[#f8fafc]">
+              Blast-Radius Simulation: {impact.policy_code}
+            </h2>
+            <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 font-mono-tech text-[11px] text-[#94a3b8]">
+              Non-mutating replay
+            </span>
+          </div>
+
+          <div className="mb-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-md border border-[#1e293b] bg-[#0b1120] p-2.5">
+              <p className="text-[11px] text-[#94a3b8]">Evaluated</p>
+              <p className="mt-0.5 font-mono-tech text-lg font-semibold text-[#f8fafc]">
+                {impact.threads_evaluated}
+              </p>
+            </div>
+            <div className="rounded-md border border-[#1e293b] bg-[#0b1120] p-2.5">
+              <p className="text-[11px] text-[#94a3b8]">Auto to HITL</p>
+              <p className="mt-0.5 font-mono-tech text-lg font-semibold text-[#fcd34d]">
+                {impact.auto_to_hitl_count}
+              </p>
+            </div>
+            <div className="rounded-md border border-[#1e293b] bg-[#0b1120] p-2.5">
+              <p className="text-[11px] text-[#94a3b8]">HITL to Auto</p>
+              <p className="mt-0.5 font-mono-tech text-lg font-semibold text-[#6ee7b7]">
+                {impact.hitl_to_auto_count}
+              </p>
+            </div>
+            <div className="rounded-md border border-[#1e293b] bg-[#0b1120] p-2.5">
+              <p className="text-[11px] text-[#94a3b8]">Net Exposure Delta</p>
+              <p className="mt-0.5 font-mono-tech text-lg font-semibold text-[#f8fafc]">
+                {impact.exposure_delta_cents > 0 ? "+" : ""}
+                {formatCents(impact.exposure_delta_cents)}
+              </p>
+            </div>
+          </div>
+
+          {impact.rows.length > 0 && (
+            <div className="w-full min-w-0 overflow-x-auto">
+              <table className="w-full min-w-[600px] text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#273549] text-[#94a3b8]">
+                    <th className="py-1.5 pr-3 font-medium">Thread</th>
+                    <th className="py-1.5 pr-3 font-medium">Order</th>
+                    <th className="py-1.5 pr-3 font-medium">Amount</th>
+                    <th className="py-1.5 pr-3 font-medium">Baseline</th>
+                    <th className="py-1.5 pr-3 font-medium">Candidate</th>
+                    <th className="py-1.5 font-medium">Team Shift</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1e293b]">
+                  {impact.rows.map((row) => (
+                    <tr
+                      key={row.thread_id}
+                      className={row.changed ? "bg-[#271d0b]/45 text-[#f8fafc]" : "text-[#cbd5e1]"}
+                    >
+                      <td className="py-1.5 pr-3 font-mono-tech">{shortId(row.thread_id, 7)}</td>
+                      <td className="py-1.5 pr-3 font-mono-tech">{row.order_id ?? "N/A"}</td>
+                      <td className="py-1.5 pr-3 font-mono-tech">
+                        {formatCents(row.requested_amount_cents)}
+                      </td>
+                      <td className="py-1.5 pr-3">{humanizeLabel(row.baseline_outcome)}</td>
+                      <td className="py-1.5 pr-3 font-medium">
+                        {humanizeLabel(row.candidate_outcome)}
+                      </td>
+                      <td className="py-1.5 text-[#94a3b8]">
+                        {row.baseline_team === row.candidate_team
+                          ? humanizeLabel(row.candidate_team ?? "auto")
+                          : `${humanizeLabel(row.baseline_team ?? "auto")} -> ${humanizeLabel(row.candidate_team ?? "auto")}`}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Order ledger */}
-      <section className="surface-panel rounded-lg p-4">
+      <section className="surface-panel min-w-0 rounded-lg p-4">
         <h2 className="mb-3 font-display text-base font-semibold text-[#f8fafc]">
           Seeded Order Ledger ({orders.length})
         </h2>
-        <div className="overflow-x-auto">
+        <div className="w-full min-w-0 overflow-x-auto">
           <table className="w-full min-w-[680px] text-left text-xs">
             <thead>
               <tr className="border-b border-[#273549] text-[#94a3b8]">

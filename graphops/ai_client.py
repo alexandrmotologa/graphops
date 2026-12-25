@@ -83,6 +83,14 @@ def _deterministic_response(state: dict) -> str:
         top = clauses[0] if clauses else None
         summary = top["content"][:220] if top else "Consult the policy knowledge base for thresholds."
         return f"Policy summary ({cited}): {summary}"
+    if outcome == "compensated":
+        rev_cents = int(state.get("compensated_from_cents") or 0)
+        comp_reason = state.get("compensation_reason") or "Post-execution adjustment reversal."
+        comp_by = state.get("compensated_by") or "Finance Controller"
+        return (
+            f"Payout for {order_id} ({format_cents(rev_cents)}) was reversed by {comp_by}. "
+            f"Net disbursed balance is now $0.00. Reason: {comp_reason}"
+        )
     if outcome == "blocked_unverified_approval":
         return (
             f"Disbursement blocked at $0.00 for {order_id} because no matching tool-written "
