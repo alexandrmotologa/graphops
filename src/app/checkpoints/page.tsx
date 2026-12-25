@@ -105,6 +105,14 @@ function CheckpointsContent() {
   }, [selectedThreadId]);
 
   const selectedCp = checkpoints.find((c) => c.checkpoint_id === selectedCpId) ?? null;
+  const latestCpState = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1].state : {};
+
+  function slaPillClass(slaState: string | undefined): string {
+    if (slaState === "breached") return "border-[#f43f5e]/50 bg-[#f43f5e]/15 text-[#fda4af]";
+    if (slaState === "at_risk") return "border-[#f59e0b]/50 bg-[#f59e0b]/15 text-[#fcd34d]";
+    if (slaState === "on_time") return "border-[#10b981]/40 bg-[#10b981]/10 text-[#6ee7b7]";
+    return "border-[#273549] bg-[#111827] text-[#cbd5e1]";
+  }
 
   async function handleFork(e: React.FormEvent) {
     e.preventDefault();
@@ -230,9 +238,9 @@ function CheckpointsContent() {
           No threads recorded in this workspace yet. Run a workflow from DAG Studio first.
         </div>
       ) : (
-        <div className="grid gap-5 lg:grid-cols-12">
+        <div className="grid min-w-0 gap-5 lg:grid-cols-12">
           {/* Thread selector */}
-          <aside className="surface-panel space-y-2 rounded-lg p-4 lg:col-span-4">
+          <aside className="surface-panel min-w-0 space-y-2 rounded-lg p-4 lg:col-span-4">
             <h2 className="font-display text-sm font-semibold text-[#f8fafc]">
               Threads ({threads.length})
             </h2>
@@ -259,6 +267,22 @@ function CheckpointsContent() {
                       <span className="nowrap-control rounded border border-[#273549] bg-[#111827] px-1.5 py-0.5 text-[10px] font-medium text-[#cbd5e1]">
                         {humanizeLabel(t.outcome ?? t.status)}
                       </span>
+                      {t.status === "interrupted" && t.assigned_team && (
+                        <span className="nowrap-control rounded border border-[#06b6d4]/35 bg-[#0b1120] px-1.5 py-0.5 text-[10px] text-[#a5f3fc]">
+                          {humanizeLabel(t.assigned_team)}
+                        </span>
+                      )}
+                      {t.status === "interrupted" &&
+                        t.sla_status?.sla_state &&
+                        ["on_time", "at_risk", "breached"].includes(t.sla_status.sla_state) && (
+                          <span
+                            className={`nowrap-control rounded border px-1.5 py-0.5 text-[10px] font-medium ${slaPillClass(
+                              t.sla_status.sla_state
+                            )}`}
+                          >
+                            SLA {humanizeLabel(t.sla_status.sla_state)}
+                          </span>
+                        )}
                       {t.parent_thread_id && (
                         <span className="nowrap-control inline-flex items-center gap-1 rounded border border-[#06b6d4]/40 bg-[#06b6d4]/10 px-1.5 py-0.5 text-[10px] text-[#67e8f9]">
                           <GitFork className="h-2.5 w-2.5" aria-hidden="true" />
@@ -281,15 +305,15 @@ function CheckpointsContent() {
           </aside>
 
           {/* Checkpoint detail + Fork form */}
-          <div className="space-y-4 lg:col-span-8">
+          <div className="min-w-0 space-y-4 lg:col-span-8">
             {activeThread && (
-              <section className="surface-panel rounded-lg p-4">
-                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h2 className="font-display text-base font-semibold text-[#f8fafc]">
+              <section className="surface-panel min-w-0 rounded-lg p-4">
+                <div className="mb-3 flex min-w-0 flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <h2 className="break-words font-display text-base font-semibold text-[#f8fafc]">
                       {activeThread.title}
                     </h2>
-                    <p className="font-mono-tech text-xs text-[#94a3b8]">
+                    <p className="break-all font-mono-tech text-xs text-[#94a3b8] sm:break-normal">
                       {activeThread.thread_id}
                       {activeThread.parent_thread_id
                         ? ` | forked from ${shortId(activeThread.parent_thread_id, 7)} @ ${humanizeLabel(
@@ -298,13 +322,63 @@ function CheckpointsContent() {
                         : ""}
                     </p>
                   </div>
-                  <span className="nowrap-control rounded border border-[#334155] bg-[#0b1120] px-2 py-0.5 text-xs text-[#cbd5e1]">
-                    {checkpoints.length} checkpoints
-                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {latestCpState.schema_version !== undefined && (
+                      <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 font-mono-tech text-xs text-[#94a3b8]">
+                        schema v{String(latestCpState.schema_version)}
+                      </span>
+                    )}
+                    <span className="nowrap-control rounded border border-[#334155] bg-[#0b1120] px-2 py-0.5 text-xs text-[#cbd5e1]">
+                      {checkpoints.length} checkpoints
+                    </span>
+                  </div>
                 </div>
+                {Boolean(
+                  latestCpState.assigned_team ||
+                    latestCpState.hitl_authority_role ||
+                    latestCpState.hitl_reviewer
+                ) && (
+                  <div className="mb-3 flex flex-wrap items-center gap-1.5 text-[11px]">
+                    {Boolean(latestCpState.assigned_team) && (
+                      <span className="nowrap-control rounded border border-[#06b6d4]/35 bg-[#0b1120] px-2 py-0.5 text-[#a5f3fc]">
+                        Team: {humanizeLabel(String(latestCpState.assigned_team))}
+                      </span>
+                    )}
+                    {Boolean(latestCpState.required_authority_role) && (
+                      <span className="nowrap-control rounded border border-[#f59e0b]/35 bg-[#0b1120] px-2 py-0.5 text-[#fde68a]">
+                        Required: {humanizeLabel(String(latestCpState.required_authority_role))}
+                      </span>
+                    )}
+                    {Boolean(latestCpState.hitl_reviewer) && (
+                      <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 text-[#cbd5e1]">
+                        Reviewer: {String(latestCpState.hitl_reviewer)}
+                      </span>
+                    )}
+                    {Boolean(latestCpState.hitl_authority_role) && (
+                      <span className="nowrap-control rounded border border-[#10b981]/35 bg-[#0b1120] px-2 py-0.5 text-[#a7f3d0]">
+                        Role: {humanizeLabel(String(latestCpState.hitl_authority_role))}
+                      </span>
+                    )}
+                    {Boolean(latestCpState.hitl_actor_type) && (
+                      <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 text-[#cbd5e1]">
+                        {humanizeLabel(String(latestCpState.hitl_actor_type))}
+                      </span>
+                    )}
+                    {Boolean(latestCpState.hitl_source_system) && (
+                      <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 text-[#cbd5e1]">
+                        {humanizeLabel(String(latestCpState.hitl_source_system))}
+                      </span>
+                    )}
+                    {Boolean(latestCpState.hitl_auth_method) && (
+                      <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 font-mono-tech text-[#cbd5e1]">
+                        {humanizeLabel(String(latestCpState.hitl_auth_method))}
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 {/* Step rail */}
-                <div className="flex gap-1.5 overflow-x-auto pb-2">
+                <div className="flex w-full min-w-0 gap-1.5 overflow-x-auto pb-2">
                   {checkpoints
                     .filter((cp) => cp.node_name !== "initial_state" && cp.node_name !== "loop")
                     .map((cp) => {
@@ -336,7 +410,7 @@ function CheckpointsContent() {
                   })}
                 </div>
                 {parentSummary && (
-                  <div className="mt-3 rounded-md border border-[#06b6d4]/35 bg-[#0b1120] p-3 text-xs">
+                  <div className="mt-3 min-w-0 rounded-md border border-[#06b6d4]/35 bg-[#0b1120] p-3 text-xs">
                     <p className="mb-2 font-display font-semibold text-[#67e8f9]">
                       Parent vs Fork Comparison
                     </p>
@@ -381,8 +455,8 @@ function CheckpointsContent() {
 
             {selectedCp && (
               <>
-                <section className="surface-panel rounded-lg p-4">
-                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <section className="surface-panel min-w-0 rounded-lg p-4">
+                  <div className="mb-2.5 flex min-w-0 flex-wrap items-center justify-between gap-2">
                     <h3 className="font-display text-sm font-semibold text-[#f8fafc]">
                       State Delta at Step {selectedCp.step_index} ({humanizeLabel(selectedCp.node_name)})
                     </h3>
@@ -393,7 +467,7 @@ function CheckpointsContent() {
                   {selectedCp.deltas.length === 0 ? (
                     <p className="text-xs text-[#94a3b8]">No state mutations recorded at this step.</p>
                   ) : (
-                    <div className="overflow-x-auto">
+                    <div className="w-full min-w-0 overflow-x-auto">
                       <table className="w-full text-left text-xs">
                         <thead>
                           <tr className="border-b border-[#273549] text-[#94a3b8]">
@@ -421,7 +495,7 @@ function CheckpointsContent() {
                                   {d.kind}
                                 </span>
                               </td>
-                              <td className="max-w-xs truncate py-1.5 font-mono-tech text-[#cbd5e1]">
+                              <td className="max-w-[160px] truncate py-1.5 font-mono-tech text-[#cbd5e1] sm:max-w-xs">
                                 {d.field.endsWith("_cents") && typeof d.after === "number"
                                   ? formatCents(d.after)
                                   : JSON.stringify(d.after)}
@@ -435,7 +509,7 @@ function CheckpointsContent() {
                 </section>
 
                 {/* Time-Travel Fork Form */}
-                <form onSubmit={handleFork} className="surface-panel rounded-lg p-4">
+                <form onSubmit={handleFork} className="surface-panel min-w-0 rounded-lg p-4">
                   <div className="mb-3 flex items-center gap-2">
                     <GitBranch className="h-4 w-4 text-[#06b6d4]" aria-hidden="true" />
                     <h3 className="font-display text-sm font-semibold text-[#f8fafc]">
@@ -540,11 +614,11 @@ function CheckpointsContent() {
                   </div>
                 </form>
 
-                <section className="surface-panel rounded-lg p-4">
+                <section className="surface-panel min-w-0 rounded-lg p-4">
                   <h3 className="mb-2 font-display text-sm font-semibold text-[#f8fafc]">
                     Raw Serialized State JSON
                   </h3>
-                  <pre className="max-h-72 overflow-auto rounded-md border border-[#1e293b] bg-[#0b1120] p-3 font-mono-tech text-xs text-[#cbd5e1]">
+                  <pre className="max-h-72 w-full max-w-full min-w-0 overflow-auto rounded-md border border-[#1e293b] bg-[#0b1120] p-3 font-mono-tech text-xs text-[#cbd5e1]">
                     {JSON.stringify(selectedCp.state, null, 2)}
                   </pre>
                 </section>

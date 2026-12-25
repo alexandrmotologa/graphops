@@ -1,4 +1,6 @@
 import type {
+  ActorType,
+  AuthorityRole,
   HealthResponse,
   HitlDecision,
   OrderRecord,
@@ -244,6 +246,11 @@ export async function streamResumeThread(
     reviewer_note?: string;
     modified_amount_cents?: number | null;
     expected_checkpoint_id?: string | null;
+    actor_type?: ActorType;
+    actor_id?: string | null;
+    authority_role?: AuthorityRole;
+    source_system?: string;
+    delegated_by?: string | null;
   },
   onEvent: (event: SseEvent) => void
 ): Promise<void> {
@@ -253,4 +260,17 @@ export async function streamResumeThread(
     body: JSON.stringify(payload),
   });
   await consumeSseResponse(res, onEvent);
+}
+
+export async function sweepSlaEscalations(): Promise<{
+  checked: number;
+  escalated_count: number;
+  escalated_thread_ids: string[];
+}> {
+  const res = await fetch("/api/threads/sweep-sla", {
+    method: "POST",
+    headers: buildHeaders(),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return res.json();
 }

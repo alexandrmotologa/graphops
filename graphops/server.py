@@ -11,7 +11,9 @@ from typing import Any
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
 
+from graphops.authority import CURRENT_SCHEMA_VERSION, verify_inbound_hmac
 from graphops.config import (
     AUTO_APPROVAL_LIMIT_CENTS,
     EMBEDDING_MODEL_ID,
@@ -31,6 +33,7 @@ from graphops.state import (
     PolicySearchRequest,
     ResumeThreadRequest,
     RunThreadRequest,
+    SignedResumeCallbackRequest,
 )
 from graphops.store import build_store
 
@@ -49,7 +52,12 @@ app.add_middleware(
     allow_origins=list(settings.allowed_origins),
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Workspace-Id"],
+    allow_headers=[
+        "Content-Type",
+        "X-Workspace-Id",
+        "X-GraphOps-Timestamp",
+        "X-GraphOps-Signature-256",
+    ],
 )
 
 
@@ -100,6 +108,9 @@ def health() -> dict[str, Any]:
         "auto_approval_limit_cents": AUTO_APPROVAL_LIMIT_CENTS,
         "max_graph_steps": MAX_GRAPH_STEPS,
         "rrf_k": RRF_K,
+        "schema_version": CURRENT_SCHEMA_VERSION,
+        "require_resume_auth": settings.require_resume_auth,
+        "resume_callback_configured": bool(settings.resume_hmac_secret),
     }
 
 
@@ -111,6 +122,9 @@ def get_topology() -> dict[str, Any]:
         "auto_approval_limit_cents": AUTO_APPROVAL_LIMIT_CENTS,
         "max_graph_steps": MAX_GRAPH_STEPS,
         "rrf_k": RRF_K,
+        "schema_version": CURRENT_SCHEMA_VERSION,
+        "require_resume_auth": settings.require_resume_auth,
+        "resume_callback_configured": bool(settings.resume_hmac_secret),
     }
 
 
@@ -126,8 +140,16 @@ def list_threads(
 ) -> dict[str, Any]:
     ws = _resolve_workspace(x_workspace_id)
     store.ensure_workspace(ws)
-    threads = store.list_threads(ws, limit=limit)
-    return {"workspace_id": ws, "threads": [t.model_dump() for t in threads]}
+    threads = engine.list_threads_enriched(ws, limit=limit)
+    return {"workspace_id": ws, "threads": threads}
+
+
+@app.post("/api/threads/sweep-sla")
+def sweep_sla(
+    x_workspace_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    ws = _resolve_workspace(x_workspace_id)
+    return engine.sweep_sla_escalations(ws)
 
 
 @app.get("/api/threads/{thread_id}")
@@ -218,6 +240,11 @@ def resume_thread(
 ) -> dict[str, Any]:
     ws = _resolve_workspace(x_workspace_id)
     tid = _validate_thread_id(thread_id)
+    if settings.require_resume_auth:
+        raise HTTPException(
+            status_code=403,
+            detail="Direct studio resume is disabled when GRAPHOPS_REQUIRE_RESUME_AUTH=true. Use /api/threads/{thread_id}/resume/callback with HMAC-SHA256 signing.",
+        )
     try:
         return engine.resume_thread_sync(
             workspace_id=ws,
@@ -228,9 +255,17 @@ def resume_thread(
             modified_amount_cents=body.modified_amount_cents,
             expected_checkpoint_id=body.expected_checkpoint_id,
             client_ip=_client_ip(request),
+            actor_type=body.actor_type or "human_user",
+            actor_id=body.actor_id,
+            authority_role=body.authority_role,
+            source_system=(body.source_system or "studio_ui").strip()[:40],
+            auth_method="studio_role_selector" if body.authority_role else "legacy_unverified",
+            delegated_by=body.delegated_by,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
@@ -249,6 +284,15 @@ def resume_thread_stream(
     ip = _client_ip(request)
 
     def event_iter() -> Iterator[str]:
+        if settings.require_resume_auth:
+            yield format_sse_event(
+                "error",
+                {
+                    "status": 403,
+                    "detail": "Direct studio resume is disabled when GRAPHOPS_REQUIRE_RESUME_AUTH=true. Use /api/threads/{thread_id}/resume/callback with HMAC-SHA256 signing.",
+                },
+            )
+            return
         try:
             for item in engine.resume_thread_stream(
                 workspace_id=ws,
@@ -259,10 +303,18 @@ def resume_thread_stream(
                 modified_amount_cents=body.modified_amount_cents,
                 expected_checkpoint_id=body.expected_checkpoint_id,
                 client_ip=ip,
+                actor_type=body.actor_type or "human_user",
+                actor_id=body.actor_id,
+                authority_role=body.authority_role,
+                source_system=(body.source_system or "studio_ui").strip()[:40],
+                auth_method="studio_role_selector" if body.authority_role else "legacy_unverified",
+                delegated_by=body.delegated_by,
             ):
                 yield format_sse_event(item["event"], item["data"])
         except LookupError as exc:
             yield format_sse_event("error", {"status": 404, "detail": str(exc)})
+        except PermissionError as exc:
+            yield format_sse_event("error", {"status": 403, "detail": str(exc)})
         except RuntimeError as exc:
             yield format_sse_event("error", {"status": 409, "detail": str(exc)})
         except ValueError as exc:
@@ -279,6 +331,67 @@ def resume_thread_stream(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.post("/api/threads/{thread_id}/resume/callback")
+async def resume_thread_callback(
+    thread_id: str,
+    request: Request,
+    x_workspace_id: str | None = Header(default=None),
+    x_graphops_timestamp: str | None = Header(default=None, alias="X-GraphOps-Timestamp"),
+    x_graphops_signature_256: str | None = Header(default=None, alias="X-GraphOps-Signature-256"),
+) -> dict[str, Any]:
+    ws = _resolve_workspace(x_workspace_id)
+    tid = _validate_thread_id(thread_id)
+    if not settings.resume_hmac_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="Signed callback endpoint is not configured (GRAPHOPS_RESUME_HMAC_SECRET is unset).",
+        )
+    raw_body = await request.body()
+    ok, auth_err = verify_inbound_hmac(
+        raw_body=raw_body,
+        timestamp_header=x_graphops_timestamp,
+        signature_header=x_graphops_signature_256,
+        secret=settings.resume_hmac_secret,
+        max_skew_sec=settings.resume_timestamp_skew_sec,
+    )
+    if not ok:
+        raise HTTPException(status_code=401, detail=auth_err or "Invalid callback signature.")
+
+    try:
+        parsed_json = json.loads(raw_body.decode("utf-8"))
+        body = SignedResumeCallbackRequest.model_validate(parsed_json)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON callback payload.") from exc
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+    try:
+        return engine.resume_thread_sync(
+            workspace_id=ws,
+            thread_id=tid,
+            decision=body.decision,
+            reviewer_name=body.reviewer_name,
+            reviewer_note=body.reviewer_note or "",
+            modified_amount_cents=body.modified_amount_cents,
+            expected_checkpoint_id=body.expected_checkpoint_id,
+            client_ip=_client_ip(request),
+            actor_type=body.actor_type,
+            actor_id=body.actor_id,
+            authority_role=body.authority_role,
+            source_system=body.source_system,
+            auth_method="hmac_sha256",
+            delegated_by=body.delegated_by,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/threads/{thread_id}/fork")
@@ -343,6 +456,15 @@ def export_thread(
             "outcome",
             "hitl_decision",
             "hitl_reviewer",
+            "assigned_team",
+            "required_authority_role",
+            "hitl_authority_role",
+            "hitl_actor_type",
+            "hitl_actor_id",
+            "hitl_source_system",
+            "hitl_auth_method",
+            "hitl_delegated_by",
+            "sla_due_at",
         ]
     )
     for cp in detail["checkpoints"]:
@@ -362,6 +484,15 @@ def export_thread(
                 _csv_safe(s.get("outcome") or ""),
                 _csv_safe(s.get("hitl_decision") or ""),
                 _csv_safe(s.get("hitl_reviewer") or ""),
+                _csv_safe(s.get("assigned_team") or ""),
+                _csv_safe(s.get("required_authority_role") or ""),
+                _csv_safe(s.get("hitl_authority_role") or ""),
+                _csv_safe(s.get("hitl_actor_type") or ""),
+                _csv_safe(s.get("hitl_actor_id") or ""),
+                _csv_safe(s.get("hitl_source_system") or ""),
+                _csv_safe(s.get("hitl_auth_method") or ""),
+                _csv_safe(s.get("hitl_delegated_by") or ""),
+                _csv_safe(s.get("sla_due_at") or ""),
             ]
         )
     return Response(

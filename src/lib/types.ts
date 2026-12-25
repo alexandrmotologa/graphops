@@ -8,6 +8,24 @@ export type IntentType =
 export type ThreadStatus = "running" | "interrupted" | "completed" | "failed";
 export type HitlDecision = "approved" | "rejected" | "modified";
 export type CustomerTier = "standard" | "plus" | "vip" | "enterprise";
+export type ActorType = "human_user" | "external_agent" | "webhook_callback";
+export type AuthorityRole =
+  | "external_agent"
+  | "support_l2"
+  | "ops_lead"
+  | "finance_controller";
+export type AuthMethod = "hmac_sha256" | "studio_role_selector" | "legacy_unverified";
+export type TeamQueue =
+  | "support_ops"
+  | "operations_leads"
+  | "finance_approvals"
+  | "risk_and_legal_ops";
+export type SlaState = "on_time" | "at_risk" | "breached" | "resolved" | "none";
+
+export interface SlaStatus {
+  sla_state: SlaState;
+  remaining_seconds: number | null;
+}
 
 export interface PolicyCitation {
   id: string;
@@ -87,6 +105,11 @@ export interface InterruptPayload {
   summary?: string;
   cited_policies?: string[];
   order_snapshot?: OrderRecord | null;
+  order_state_hash?: string | null;
+  assigned_team?: TeamQueue | null;
+  required_authority_role?: AuthorityRole | null;
+  sla_due_at?: string | null;
+  escalation_target_team?: string | null;
 }
 
 export interface CheckpointView {
@@ -116,6 +139,10 @@ export interface ThreadSummary {
   order_id: string | null;
   execution_mode: string;
   final_response: string | null;
+  assigned_team?: TeamQueue | null;
+  required_authority_role?: AuthorityRole | null;
+  sla_due_at?: string | null;
+  sla_status?: SlaStatus | null;
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -137,6 +164,7 @@ export interface ThreadDetailResponse {
   checkpoints: CheckpointView[];
   pending_interrupt: InterruptPayload | null;
   latest_state?: Record<string, unknown>;
+  sla_status?: SlaStatus | null;
   parent_summary?: ParentSummary | null;
 }
 
@@ -149,6 +177,9 @@ export interface HealthResponse {
   auto_approval_limit_cents: number;
   max_graph_steps: number;
   rrf_k: number;
+  schema_version?: number;
+  require_resume_auth?: boolean;
+  resume_callback_configured?: boolean;
 }
 
 export interface SseEvent {

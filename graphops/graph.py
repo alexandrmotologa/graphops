@@ -6,6 +6,7 @@ import json
 import time
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -13,6 +14,14 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from graphops.ai_client import synthesize_final_response
+from graphops.authority import (
+    CURRENT_SCHEMA_VERSION,
+    compute_order_state_hash,
+    compute_sla_status,
+    evaluate_resume_authority,
+    resolve_pause_routing,
+    upcast_checkpoint_state,
+)
 from graphops.checkpointer import GraphOpsCheckpointSaver, compute_state_deltas
 from graphops.config import (
     AUTO_APPROVAL_LIMIT_CENTS,
@@ -26,7 +35,10 @@ from graphops.config import (
 )
 from graphops.rag import retrieve_policy_clauses
 from graphops.state import (
+    ActorType,
     AgentState,
+    AuthMethodType,
+    AuthorityRoleType,
     CheckpointView,
     CustomerTierType,
     HitlDecisionType,
@@ -219,6 +231,7 @@ class GraphOpsEngine:
                 "visited_nodes": visited,
                 "last_node": "tool_lookup",
                 "order_snapshot": order_snapshot,
+                "order_state_hash": compute_order_state_hash(order_snapshot),
                 "requested_amount_cents": max(0, requested),
                 "tool_observations": observations,
                 "next_node": "action_guard",
@@ -271,6 +284,31 @@ class GraphOpsEngine:
                 next_node = "execute"
                 outcome = "auto_approved"
 
+            routing_fields: dict[str, Any] = {
+                "assigned_team": None,
+                "required_authority_role": None,
+                "sla_due_at": None,
+                "escalation_target_team": None,
+            }
+            if hitl_required and next_node == "hitl_pause":
+                routing = resolve_pause_routing(
+                    effective_tier=effective_tier,
+                    order_status=order.status if order else None,
+                    prior_refunds_90d=order.prior_refunds_90d if order else 0,
+                    requested_amount_cents=requested,
+                    intent=intent,
+                    delivered_days_ago=order.delivered_days_ago if order else None,
+                    policy_window_days=window_days,
+                    top_cosine_score=top_cosine,
+                    negative_amount_detected=has_negative_amount(msg_text),
+                )
+                routing_fields = {
+                    "assigned_team": routing["assigned_team"],
+                    "required_authority_role": routing["required_authority_role"],
+                    "sla_due_at": routing["sla_due_at"],
+                    "escalation_target_team": routing["escalation_target_team"],
+                }
+
             return {
                 "step_count": step_count,
                 "visited_nodes": visited,
@@ -279,6 +317,7 @@ class GraphOpsEngine:
                 "risk_reasons": reasons,
                 "hitl_required": hitl_required,
                 "hitl_reason": "; ".join(reasons) if reasons else None,
+                **routing_fields,
                 "next_node": next_node,
                 "outcome": outcome,
             }
@@ -309,6 +348,11 @@ class GraphOpsEngine:
                     c.get("policy_code") for c in (state.get("retrieved_clauses") or [])[:3]
                 ],
                 "order_snapshot": state.get("order_snapshot"),
+                "order_state_hash": state.get("order_state_hash"),
+                "assigned_team": state.get("assigned_team"),
+                "required_authority_role": state.get("required_authority_role"),
+                "sla_due_at": state.get("sla_due_at"),
+                "escalation_target_team": state.get("escalation_target_team"),
             }
 
             # Real LangGraph interrupt() suspends graph execution and persists checkpoint
@@ -320,6 +364,13 @@ class GraphOpsEngine:
                 decision = "rejected"
             reviewer = str(decision_data.get("reviewer_name") or "Operations Reviewer")[:80]
             note = str(decision_data.get("reviewer_note") or "")[:500]
+            actor_type = decision_data.get("actor_type") or "human_user"
+            actor_id = decision_data.get("actor_id")
+            authority_role = decision_data.get("authority_role")
+            source_system = str(decision_data.get("source_system") or "studio_ui")[:40]
+            auth_method = decision_data.get("auth_method") or "legacy_unverified"
+            delegated_by = decision_data.get("delegated_by")
+            resumed_at = str(decision_data.get("resumed_at") or datetime.now(UTC).isoformat())
             requested = int(state.get("requested_amount_cents") or 0)
             approved = requested
             if decision == "modified":
@@ -335,6 +386,13 @@ class GraphOpsEngine:
                 "hitl_decision": decision,
                 "hitl_reviewer": reviewer,
                 "hitl_note": note,
+                "hitl_actor_type": actor_type,
+                "hitl_actor_id": str(actor_id)[:80] if actor_id else None,
+                "hitl_authority_role": authority_role,
+                "hitl_source_system": source_system,
+                "hitl_auth_method": auth_method,
+                "hitl_delegated_by": str(delegated_by)[:80] if delegated_by else None,
+                "hitl_resumed_at": resumed_at,
                 "approved_amount_cents": approved,
                 "next_node": "reject_case" if decision == "rejected" else "execute",
                 "outcome": decision,
@@ -685,6 +743,7 @@ class GraphOpsEngine:
         thread_id = _new_thread_id()
         resolved_title = (title or message[:64]).strip()
         initial_state: AgentState = {
+            "schema_version": CURRENT_SCHEMA_VERSION,
             "thread_id": thread_id,
             "workspace_id": workspace_id,
             "user_message": message,
@@ -736,6 +795,13 @@ class GraphOpsEngine:
         modified_amount_cents: int | None = None,
         expected_checkpoint_id: str | None = None,
         client_ip: str = "127.0.0.1",
+        *,
+        actor_type: ActorType = "human_user",
+        actor_id: str | None = None,
+        authority_role: AuthorityRoleType | None = None,
+        source_system: str = "studio_ui",
+        auth_method: AuthMethodType | None = None,
+        delegated_by: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         self.store.ensure_workspace(workspace_id)
         thread = self.store.get_thread(workspace_id, thread_id)
@@ -751,7 +817,7 @@ class GraphOpsEngine:
         if expected_checkpoint_id and head_cp["checkpoint_id"] != expected_checkpoint_id:
             raise RuntimeError("Checkpoint mismatch: thread head has already advanced.")
 
-        state_json = head_cp.get("state_json") or {}
+        state_json = upcast_checkpoint_state(head_cp.get("state_json") or {})
         requested = int(state_json.get("requested_amount_cents") or 0)
         order_snap = state_json.get("order_snapshot") or {}
         order_total = int(order_snap.get("total_cents") or 0)
@@ -765,6 +831,44 @@ class GraphOpsEngine:
                     f"Modified amount must be between $0.00 and {format_cents(max_allowed)}."
                 )
 
+        # Order drift freshness guard: block stale payouts if underlying ledger mutated while paused
+        stored_order_hash = state_json.get("order_state_hash")
+        order_id = state_json.get("order_id")
+        if decision in ("approved", "modified") and stored_order_hash and stored_order_hash != "none" and order_id:
+            live_order = self.store.get_order(workspace_id, str(order_id))
+            live_hash = compute_order_state_hash(live_order)
+            if live_hash != stored_order_hash:
+                raise RuntimeError(
+                    f"Order {order_id} changed while paused (live state drift detected). "
+                    "Fork from tool_lookup to re-triage or reject this claim."
+                )
+
+        # Pre-check authority before transitioning status or resuming the checkpoint
+        if authority_role is None:
+            if self.settings.require_resume_auth:
+                raise PermissionError("Verified authority_role is required when resume auth is enforced.")
+            effective_role: AuthorityRoleType = "finance_controller"
+            effective_auth_method: AuthMethodType = auth_method or "legacy_unverified"
+        else:
+            effective_role = authority_role
+            effective_auth_method = auth_method or "studio_role_selector"
+            effective_tier = state_json.get("customer_tier_override") or order_snap.get("customer_tier")
+            allowed, denial_reason = evaluate_resume_authority(
+                decision=decision,
+                actor_type=actor_type,
+                authority_role=effective_role,
+                requested_amount_cents=requested,
+                modified_amount_cents=modified_amount_cents,
+                effective_tier=effective_tier,
+                order_status=order_snap.get("status"),
+                prior_refunds_90d=int(order_snap.get("prior_refunds_90d") or 0),
+                intent=state_json.get("intent"),
+                required_authority_role=state_json.get("required_authority_role"),
+                assigned_team=state_json.get("assigned_team"),
+            )
+            if not allowed:
+                raise PermissionError(denial_reason or "Authority denied for this resume request.")
+
         # Mark thread running before invoking Command(resume=...) to reduce double-resume race window
         running_thread = thread.model_copy(update={"status": "running"})
         self.store.upsert_thread(workspace_id, running_thread)
@@ -775,6 +879,10 @@ class GraphOpsEngine:
                 "thread_id": thread_id,
                 "decision": decision,
                 "reviewer_name": reviewer_name,
+                "authority_role": effective_role,
+                "actor_type": actor_type,
+                "source_system": source_system,
+                "auth_method": effective_auth_method,
             },
         }
         resume_payload = {
@@ -782,6 +890,13 @@ class GraphOpsEngine:
             "reviewer_name": reviewer_name,
             "reviewer_note": reviewer_note,
             "modified_amount_cents": modified_amount_cents,
+            "actor_type": actor_type,
+            "actor_id": actor_id or reviewer_name,
+            "authority_role": effective_role,
+            "source_system": source_system,
+            "auth_method": effective_auth_method,
+            "delegated_by": delegated_by,
+            "resumed_at": datetime.now(UTC).isoformat(),
         }
         try:
             yield from self._stream_graph_execution(
@@ -869,7 +984,7 @@ class GraphOpsEngine:
                 checkpoint_b64=str(row["checkpoint_b64"]),
                 metadata_type=str(row["metadata_type"]),
                 metadata_b64=str(row["metadata_b64"]),
-                state_json=dict(row.get("state_json") or {}),
+                state_json=upcast_checkpoint_state(row.get("state_json") or {}),
                 pending_interrupt=None,
                 duration_ms=int(row.get("duration_ms") or 0),
             )
@@ -891,11 +1006,23 @@ class GraphOpsEngine:
 
         # Pick the safe upstream node so downstream policy/lookup/guard nodes re-evaluate patched fields
         update_values: dict[str, Any] = {
+            "schema_version": CURRENT_SCHEMA_VERSION,
             "thread_id": new_thread_id,
             "workspace_id": workspace_id,
             "hitl_decision": None,
             "hitl_reviewer": None,
             "hitl_note": None,
+            "hitl_actor_type": None,
+            "hitl_actor_id": None,
+            "hitl_authority_role": None,
+            "hitl_source_system": None,
+            "hitl_auth_method": None,
+            "hitl_delegated_by": None,
+            "hitl_resumed_at": None,
+            "assigned_team": None,
+            "required_authority_role": None,
+            "sla_due_at": None,
+            "escalation_target_team": None,
             "final_response": None,
             "outcome": None,
             **clean_patch,
@@ -903,6 +1030,7 @@ class GraphOpsEngine:
         if "user_message" in clean_patch or fork_from_node in ("__start__", "initial_state", "supervisor"):
             as_node = "supervisor"
             update_values["order_snapshot"] = None
+            update_values["order_state_hash"] = None
             if "user_message" in clean_patch:
                 if "order_id" not in clean_patch:
                     update_values["order_id"] = None
@@ -912,8 +1040,10 @@ class GraphOpsEngine:
             # Always re-run tool_lookup when order_id changes so stale snapshots are never reused
             as_node = "policy_rag"
             update_values["order_snapshot"] = None
+            update_values["order_state_hash"] = None
         elif fork_from_node in ("triage", "policy_rag"):
             as_node = fork_from_node
+            update_values["order_state_hash"] = None
         else:
             as_node = "tool_lookup"
 
@@ -959,7 +1089,7 @@ class GraphOpsEngine:
         views: list[CheckpointView] = []
         prev_state: dict[str, Any] | None = None
         for r in rows:
-            curr_state = dict(r.get("state_json") or {})
+            curr_state = upcast_checkpoint_state(r.get("state_json") or {})
             deltas = compute_state_deltas(prev_state, curr_state)
             views.append(
                 CheckpointView(
@@ -1001,13 +1131,125 @@ class GraphOpsEngine:
                     "approved_amount_cents": int(p_state.get("approved_amount_cents") or 0),
                     "risk_score": float(p_state.get("risk_score") or 0.0),
                 }
+        latest_state = checkpoints[-1].state if checkpoints else {}
+        sla_due_at = (
+            pending_interrupt.get("sla_due_at")
+            if isinstance(pending_interrupt, dict) and pending_interrupt.get("sla_due_at")
+            else latest_state.get("sla_due_at")
+        )
+        sla_status = compute_sla_status(sla_due_at, thread.status)
+        thread_dict = thread.model_dump()
+        thread_dict["assigned_team"] = (
+            pending_interrupt.get("assigned_team")
+            if isinstance(pending_interrupt, dict) and pending_interrupt.get("assigned_team")
+            else latest_state.get("assigned_team")
+        )
+        thread_dict["required_authority_role"] = (
+            pending_interrupt.get("required_authority_role")
+            if isinstance(pending_interrupt, dict) and pending_interrupt.get("required_authority_role")
+            else latest_state.get("required_authority_role")
+        )
+        thread_dict["sla_due_at"] = sla_due_at
+        thread_dict["sla_status"] = sla_status
         return {
-            "thread": thread.model_dump(),
+            "thread": thread_dict,
             "checkpoints": [cp.model_dump() for cp in checkpoints],
             "pending_interrupt": pending_interrupt,
-            "latest_state": checkpoints[-1].state if checkpoints else {},
+            "latest_state": latest_state,
+            "sla_status": sla_status,
             "parent_summary": parent_summary,
         }
+
+    def list_threads_enriched(self, workspace_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        threads = self.store.list_threads(workspace_id, limit=limit)
+        out: list[dict[str, Any]] = []
+        for t in threads:
+            item = t.model_dump()
+            rows = self.store.list_checkpoints(workspace_id, t.thread_id, "", limit=200)
+            latest_state = upcast_checkpoint_state(rows[-1].get("state_json") or {}) if rows else {}
+            pending_interrupt = rows[-1].get("pending_interrupt") if rows else None
+            sla_due_at = (
+                pending_interrupt.get("sla_due_at")
+                if isinstance(pending_interrupt, dict) and pending_interrupt.get("sla_due_at")
+                else latest_state.get("sla_due_at")
+            )
+            item["assigned_team"] = (
+                pending_interrupt.get("assigned_team")
+                if isinstance(pending_interrupt, dict) and pending_interrupt.get("assigned_team")
+                else latest_state.get("assigned_team")
+            )
+            item["required_authority_role"] = (
+                pending_interrupt.get("required_authority_role")
+                if isinstance(pending_interrupt, dict) and pending_interrupt.get("required_authority_role")
+                else latest_state.get("required_authority_role")
+            )
+            item["sla_due_at"] = sla_due_at
+            item["sla_status"] = compute_sla_status(sla_due_at, t.status)
+            out.append(item)
+        return out
+
+    def sweep_sla_escalations(self, workspace_id: str, limit: int = 200) -> dict[str, Any]:
+        """Idempotently inspect interrupted threads and emit sla_breached webhook once per breach."""
+        self.store.ensure_workspace(workspace_id)
+        threads = self.store.list_threads(workspace_id, limit=limit)
+        escalated: list[str] = []
+        checked = 0
+        for t in threads:
+            if t.status != "interrupted":
+                continue
+            checked += 1
+            rows = self.store.list_checkpoints(workspace_id, t.thread_id, "", limit=200)
+            if not rows:
+                continue
+            last = rows[-1]
+            state_json = upcast_checkpoint_state(last.get("state_json") or {})
+            pending_interrupt = last.get("pending_interrupt")
+            sla_due_at = (
+                pending_interrupt.get("sla_due_at")
+                if isinstance(pending_interrupt, dict) and pending_interrupt.get("sla_due_at")
+                else state_json.get("sla_due_at")
+            )
+            sla_status = compute_sla_status(sla_due_at, t.status)
+            if sla_status["sla_state"] != "breached":
+                continue
+            if state_json.get("sla_escalated_at"):
+                continue
+
+            now_iso = datetime.now(UTC).isoformat()
+            if self.settings.webhook_url:
+                send_escalation_webhook(
+                    self.settings.webhook_url,
+                    self.settings.webhook_hmac_secret,
+                    {
+                        "event": "sla_breached",
+                        "thread_id": t.thread_id,
+                        "assigned_team": state_json.get("assigned_team"),
+                        "required_authority_role": state_json.get("required_authority_role"),
+                        "escalation_target_team": state_json.get("escalation_target_team"),
+                        "sla_due_at": sla_due_at,
+                        "escalated_at": now_iso,
+                    },
+                )
+            updated_state = dict(state_json)
+            updated_state["sla_escalated_at"] = now_iso
+            self.store.put_checkpoint(
+                workspace_id=workspace_id,
+                thread_id=t.thread_id,
+                checkpoint_ns=str(last.get("checkpoint_ns") or ""),
+                checkpoint_id=str(last["checkpoint_id"]),
+                parent_checkpoint_id=last.get("parent_checkpoint_id"),
+                node_name=str(last["node_name"]),
+                step_index=int(last["step_index"]),
+                checkpoint_type=str(last["checkpoint_type"]),
+                checkpoint_b64=str(last["checkpoint_b64"]),
+                metadata_type=str(last["metadata_type"]),
+                metadata_b64=str(last["metadata_b64"]),
+                state_json=updated_state,
+                pending_interrupt=pending_interrupt,
+                duration_ms=int(last.get("duration_ms") or 0),
+            )
+            escalated.append(t.thread_id)
+        return {"checked": checked, "escalated_count": len(escalated), "escalated_thread_ids": escalated}
 
     def run_thread_sync(
         self,
@@ -1042,6 +1284,13 @@ class GraphOpsEngine:
         modified_amount_cents: int | None = None,
         expected_checkpoint_id: str | None = None,
         client_ip: str = "127.0.0.1",
+        *,
+        actor_type: ActorType = "human_user",
+        actor_id: str | None = None,
+        authority_role: AuthorityRoleType | None = None,
+        source_system: str = "studio_ui",
+        auth_method: AuthMethodType | None = None,
+        delegated_by: str | None = None,
     ) -> dict[str, Any]:
         events = list(
             self.resume_thread_stream(
@@ -1053,6 +1302,12 @@ class GraphOpsEngine:
                 modified_amount_cents=modified_amount_cents,
                 expected_checkpoint_id=expected_checkpoint_id,
                 client_ip=client_ip,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                authority_role=authority_role,
+                source_system=source_system,
+                auth_method=auth_method,
+                delegated_by=delegated_by,
             )
         )
         return events[-1]["data"]

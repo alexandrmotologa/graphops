@@ -55,7 +55,9 @@ Live production console: https://graphops-psi.vercel.app
 - Persists typed LangGraph checkpoints and pending writes through a custom `BaseCheckpointSaver` supporting both PostgreSQL (`SupabaseStore` via PostgREST RPCs and RLS) and local SQLite WAL (`SqliteWalStore`).
 - Retrieves policy clauses using hybrid Reciprocal Rank Fusion (`k = 60`) over `vector(384)` HNSW cosine similarity and PostgreSQL `tsvector` GIN full-text search.
 - Pauses high-liability requests with `langgraph.types.interrupt()` when integer-cent limits, policy windows, prior refund counts, overpayment checks, negative monetary inputs, VIP/Enterprise rules, or grounding floors trigger.
-- Resumes paused threads via `Command(resume=...)` with `approved`, `rejected`, or `modified` decisions and reviewer audit fields, transitioning atomically through `running` and firing outbound escalation webhooks once at pause time only.
+- Resumes paused threads via `Command(resume=...)` with `approved`, `rejected`, or `modified` decisions, reviewer audit fields, role/channel authority checks (`external_agent`, `support_l2`, `ops_lead`, `finance_controller`), and live order drift detection (`HTTP 409` on mid-pause order mutation).
+- Routes paused threads to team queues (`support_ops`, `operations_leads`, `finance_approvals`, `risk_and_legal_ops`) with dynamic SLA status (`on_time`, `at_risk`, `breached`), idempotent `/api/threads/sweep-sla` escalation hooks, and read-time checkpoint schema upcasting (`v1` to `v2`).
+- Supports HMAC-SHA256 signed machine-to-machine resumes at `POST /api/threads/{thread_id}/resume/callback` with a 300-second anti-replay window (`X-GraphOps-Timestamp` and `X-GraphOps-Signature-256`).
 - Forks execution from any past checkpoint into a new immutable thread lineage with whitelisted state overrides (`user_message`, `order_id`, `requested_amount_cents`, `customer_tier_override`, `policy_override_note`), re-fetching order snapshots when `order_id` changes and showing parent vs fork outcomes side by side.
 - Streams live node transitions, retrieved citations, tool lookups, interrupts, and final responses over Server-Sent Events (SSE).
 - Works with optional Gemini or OpenAI credentials and includes a deterministic router and response compiler when API keys are omitted or rate limited.
@@ -129,7 +131,8 @@ npm run build
 
 ## Security controls
 
-- Strict input and workspace ID validation (`^[a-zA-Z0-9_-]{4,64}$`), integer-cent financial math, and overpayment detection.
+- Strict input and workspace ID validation (`^[a-zA-Z0-9_-]{4,64}$`), integer-cent financial math, overpayment detection, and mid-pause order drift hashing (`order_state_hash`).
+- Dual-mode resume authorization: frictionless role selector on `/api/threads/{thread_id}/resume` in demo mode (`GRAPHOPS_REQUIRE_RESUME_AUTH=false`), plus mandatory HMAC-SHA256 verification and 300s timestamp skew checks on `/api/threads/{thread_id}/resume/callback`.
 - Anti-SSRF outbound escalation webhook (HTTPS only, no embedded URL credentials, DNS private/loopback/link-local/metadata IP blocklist, redirects disabled, HMAC-SHA256 `X-GraphOps-Signature-256`).
 - CSV export formula-injection neutralization (`=`, `+`, `-`, `@`, `\t`, `\r`).
 - Atomic fail-closed Row-Level Security on PostgreSQL tables with `SECURITY INVOKER` RPCs and burst/daily IP rate limiting on optional LLM synthesis.

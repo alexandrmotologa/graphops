@@ -1,9 +1,16 @@
 "use client";
 
-import { useState } from "react";
-import { AlertTriangle, CheckCircle2, Edit3, Loader2, XCircle } from "lucide-react";
-import { formatCents } from "@/lib/format";
-import type { HitlDecision, InterruptPayload } from "@/lib/types";
+import { useEffect, useState } from "react";
+import { AlertTriangle, CheckCircle2, Clock, Edit3, Loader2, Shield, Users, XCircle } from "lucide-react";
+import { formatCents, formatRelativeTime, formatSlaRemaining, humanizeLabel } from "@/lib/format";
+import type { ActorType, AuthorityRole, HitlDecision, InterruptPayload } from "@/lib/types";
+
+const ROLE_RANK: Record<AuthorityRole, number> = {
+  external_agent: 1,
+  support_l2: 2,
+  ops_lead: 3,
+  finance_controller: 4,
+};
 
 interface InterruptPanelProps {
   interrupt: InterruptPayload;
@@ -14,6 +21,10 @@ interface InterruptPanelProps {
     reviewer_name: string;
     reviewer_note: string;
     modified_amount_cents?: number;
+    actor_type: ActorType;
+    actor_id: string;
+    authority_role: AuthorityRole;
+    source_system: string;
   }) => Promise<void>;
 }
 
@@ -24,11 +35,20 @@ export function InterruptPanel({
   onSubmitDecision,
 }: InterruptPanelProps) {
   const defaultDollars = ((interrupt.requested_amount_cents ?? 0) / 100).toFixed(2);
+  const initialRole: AuthorityRole = interrupt.required_authority_role ?? "ops_lead";
   const [reviewerName, setReviewerName] = useState("Elena Vance");
+  const [authorityRole, setAuthorityRole] = useState<AuthorityRole>(initialRole);
+  const [sourceSystem, setSourceSystem] = useState<string>("studio_ui");
   const [reviewerNote, setReviewerNote] = useState("");
   const [modifiedDollars, setModifiedDollars] = useState(defaultDollars);
   const [mode, setMode] = useState<HitlDecision>("approved");
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAuthorityRole(interrupt.required_authority_role ?? "ops_lead");
+    setModifiedDollars(((interrupt.requested_amount_cents ?? 0) / 100).toFixed(2));
+    setError(null);
+  }, [checkpointId, interrupt.required_authority_role, interrupt.requested_amount_cents]);
 
   const reasons = interrupt.reasons ?? [];
   const cited = interrupt.cited_policies ?? [];
@@ -37,6 +57,17 @@ export function InterruptPanel({
     typeof orderTotalCents === "number" &&
     typeof interrupt.requested_amount_cents === "number" &&
     interrupt.requested_amount_cents > orderTotalCents;
+
+  const requiredRole: AuthorityRole = interrupt.required_authority_role ?? "support_l2";
+  const willDenyRole = ROLE_RANK[authorityRole] < ROLE_RANK[requiredRole];
+
+  const slaRemainingSeconds = interrupt.sla_due_at
+    ? Math.floor((new Date(interrupt.sla_due_at).getTime() - Date.now()) / 1000)
+    : null;
+  const slaLabel =
+    slaRemainingSeconds !== null && Number.isFinite(slaRemainingSeconds)
+      ? formatSlaRemaining(slaRemainingSeconds)
+      : "";
 
   async function handleAction(decision: HitlDecision) {
     setError(null);
@@ -53,12 +84,22 @@ export function InterruptPanel({
       }
       modifiedCents = Math.round(parsed * 100);
     }
+    const actorType: ActorType =
+      authorityRole === "external_agent" || sourceSystem === "peer_agent"
+        ? "external_agent"
+        : sourceSystem === "slack_bridge" || sourceSystem === "n8n_workflow"
+          ? "webhook_callback"
+          : "human_user";
     try {
       await onSubmitDecision({
         decision,
         reviewer_name: reviewerName.trim(),
         reviewer_note: reviewerNote.trim(),
         modified_amount_cents: modifiedCents,
+        actor_type: actorType,
+        actor_id: `${authorityRole}:${reviewerName.trim().toLowerCase().replace(/\s+/g, "_")}`,
+        authority_role: authorityRole,
+        source_system: sourceSystem,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to resume thread.");
@@ -68,7 +109,7 @@ export function InterruptPanel({
   return (
     <section
       aria-label="Human-in-the-loop approval gate"
-      className="rounded-lg border border-[#f59e0b]/60 bg-[#271d0b]/55 p-4"
+      className="min-w-0 rounded-lg border border-[#f59e0b]/60 bg-[#271d0b]/55 p-4"
     >
       <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
         <div className="flex items-start gap-2.5">
@@ -90,6 +131,36 @@ export function InterruptPanel({
           {formatCents(interrupt.requested_amount_cents)}
         </span>
       </div>
+
+      {(interrupt.assigned_team || interrupt.required_authority_role || interrupt.sla_due_at) && (
+        <div className="mb-3 flex flex-wrap items-center gap-1.5 text-[11px]">
+          {interrupt.assigned_team && (
+            <span className="nowrap-control inline-flex items-center gap-1 rounded border border-[#06b6d4]/45 bg-[#0b1120]/85 px-2 py-0.5 font-medium text-[#a5f3fc]">
+              <Users className="h-3 w-3 shrink-0" aria-hidden="true" />
+              Assigned: {humanizeLabel(interrupt.assigned_team)}
+            </span>
+          )}
+          {interrupt.required_authority_role && (
+            <span className="nowrap-control inline-flex items-center gap-1 rounded border border-[#f59e0b]/45 bg-[#0b1120]/85 px-2 py-0.5 font-medium text-[#fde68a]">
+              <Shield className="h-3 w-3 shrink-0" aria-hidden="true" />
+              Requires: {humanizeLabel(interrupt.required_authority_role)}
+            </span>
+          )}
+          {interrupt.sla_due_at && (
+            <span
+              title={formatRelativeTime(interrupt.sla_due_at)}
+              className={`nowrap-control inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono-tech font-medium ${
+                slaRemainingSeconds !== null && slaRemainingSeconds <= 0
+                  ? "border-[#f43f5e]/50 bg-[#2b121b]/80 text-[#fecdd3]"
+                  : "border-[#10b981]/40 bg-[#0b1120]/85 text-[#a7f3d0]"
+              }`}
+            >
+              <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
+              SLA {slaLabel || formatRelativeTime(interrupt.sla_due_at)}
+            </span>
+          )}
+        </div>
+      )}
 
       {isOverpayment && (
         <p
@@ -129,8 +200,8 @@ export function InterruptPanel({
         </div>
       )}
 
-      <div className="grid gap-3 sm:grid-cols-2">
-        <label className="block text-xs text-[#cbd5e1]">
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+        <label className="block min-w-0 text-xs text-[#fef3c7]">
           <span className="mb-1 block font-medium">Reviewer name</span>
           <input
             type="text"
@@ -141,7 +212,7 @@ export function InterruptPanel({
           />
         </label>
 
-        <label className="block text-xs text-[#cbd5e1]">
+        <label className="block text-xs text-[#fef3c7]">
           <span className="mb-1 block font-medium">Modified payout (USD)</span>
           <input
             type="number"
@@ -155,9 +226,51 @@ export function InterruptPanel({
             className="w-full rounded-md border border-[#334155] bg-[#0b1120] px-2.5 py-1.5 font-mono-tech text-sm text-[#f8fafc] focus:border-[#06b6d4] focus:outline-none"
           />
         </label>
+
+        <label className="block min-w-0 text-xs text-[#fef3c7]">
+          <span className="mb-1 block font-medium">Acting role / principal</span>
+          <select
+            value={authorityRole}
+            onChange={(e) => {
+              setAuthorityRole(e.target.value as AuthorityRole);
+              setError(null);
+            }}
+            className="w-full min-w-0 rounded-md border border-[#334155] bg-[#0b1120] px-2.5 py-1.5 text-sm text-[#f8fafc] focus:border-[#06b6d4] focus:outline-none"
+          >
+            <option value="ops_lead">Ops Lead (up to $500 / VIP)</option>
+            <option value="finance_controller">Finance Controller (All tiers / Enterprise)</option>
+            <option value="support_l2">Support L2 (Standard/Plus &lt;= $100)</option>
+            <option value="external_agent">External Agent Sim (&lt;= $50, low risk)</option>
+          </select>
+        </label>
+
+        <label className="block text-xs text-[#fef3c7]">
+          <span className="mb-1 block font-medium">Source channel</span>
+          <select
+            value={sourceSystem}
+            onChange={(e) => setSourceSystem(e.target.value)}
+            className="w-full rounded-md border border-[#334155] bg-[#0b1120] px-2.5 py-1.5 text-sm text-[#f8fafc] focus:border-[#06b6d4] focus:outline-none"
+          >
+            <option value="studio_ui">Studio UI</option>
+            <option value="slack_bridge">Slack Bridge</option>
+            <option value="n8n_workflow">n8n Workflow</option>
+            <option value="peer_agent">Peer Agent</option>
+          </select>
+        </label>
       </div>
 
-      <label className="mt-3 block text-xs text-[#cbd5e1]">
+      {willDenyRole && (
+        <p
+          role="status"
+          className="mt-2.5 rounded-md border border-[#f43f5e]/45 bg-[#2b121b]/75 px-2.5 py-2 text-xs text-[#fecdd3]"
+        >
+          Authority preview: {humanizeLabel(authorityRole)} is below the required{" "}
+          {humanizeLabel(requiredRole)} rank for this hold. Clicking a decision button will test
+          the live backend 403 Forbidden guard without altering the paused checkpoint.
+        </p>
+      )}
+
+      <label className="mt-3 block text-xs text-[#fef3c7]">
         <span className="mb-1 block font-medium">Audit note (optional)</span>
         <textarea
           rows={2}

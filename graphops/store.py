@@ -49,6 +49,7 @@ class GraphOpsStore(Protocol):
     ) -> list[PolicyCitation]: ...
     def list_orders(self, workspace_id: str) -> list[OrderRecord]: ...
     def get_order(self, workspace_id: str, order_id: str) -> OrderRecord | None: ...
+    def upsert_order(self, workspace_id: str, order: OrderRecord) -> OrderRecord: ...
     def upsert_thread(self, workspace_id: str, thread: ThreadSummary) -> None: ...
     def list_threads(self, workspace_id: str, limit: int = 50) -> list[ThreadSummary]: ...
     def get_thread(self, workspace_id: str, thread_id: str) -> ThreadSummary | None: ...
@@ -529,6 +530,44 @@ class SqliteWalStore:
             region=r["region"],
             is_seeded=bool(r["is_seeded"]),
         )
+
+    def upsert_order(self, workspace_id: str, order: OrderRecord) -> OrderRecord:
+        now = _now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO orders (
+                  workspace_id, order_id, customer_name, customer_tier, total_cents,
+                  delivered_days_ago, status, prior_refunds_90d, sku_summary, region,
+                  is_seeded, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (workspace_id, order_id) DO UPDATE SET
+                  customer_name = excluded.customer_name,
+                  customer_tier = excluded.customer_tier,
+                  total_cents = excluded.total_cents,
+                  delivered_days_ago = excluded.delivered_days_ago,
+                  status = excluded.status,
+                  prior_refunds_90d = excluded.prior_refunds_90d,
+                  sku_summary = excluded.sku_summary,
+                  region = excluded.region,
+                  is_seeded = excluded.is_seeded
+                """,
+                (
+                    workspace_id,
+                    order.order_id.upper(),
+                    order.customer_name,
+                    order.customer_tier,
+                    int(order.total_cents),
+                    int(order.delivered_days_ago),
+                    order.status,
+                    int(order.prior_refunds_90d),
+                    order.sku_summary,
+                    order.region,
+                    1 if order.is_seeded else 0,
+                    now,
+                ),
+            )
+        return order.model_copy(update={"order_id": order.order_id.upper()})
 
     def upsert_thread(self, workspace_id: str, thread: ThreadSummary) -> None:
         now = _now_iso()
@@ -1012,6 +1051,26 @@ class SupabaseStore:
             if o.order_id.upper() == target:
                 return o
         return None
+
+    def upsert_order(self, workspace_id: str, order: OrderRecord) -> OrderRecord:
+        normalized = order.model_copy(update={"order_id": order.order_id.upper()})
+        self._rpc(
+            "graphops_upsert_order",
+            {
+                "p_workspace_id": workspace_id,
+                "p_order_id": normalized.order_id,
+                "p_customer_name": normalized.customer_name,
+                "p_customer_tier": normalized.customer_tier,
+                "p_total_cents": normalized.total_cents,
+                "p_delivered_days_ago": normalized.delivered_days_ago,
+                "p_status": normalized.status,
+                "p_prior_refunds_90d": normalized.prior_refunds_90d,
+                "p_sku_summary": normalized.sku_summary,
+                "p_region": normalized.region,
+                "p_is_seeded": normalized.is_seeded,
+            },
+        )
+        return normalized
 
     def upsert_thread(self, workspace_id: str, thread: ThreadSummary) -> None:
         self._rpc(

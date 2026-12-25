@@ -70,6 +70,9 @@ class Settings:
     webhook_hmac_secret: str
     ip_salt: str
     allowed_origins: tuple[str, ...]
+    resume_hmac_secret: str = ""
+    require_resume_auth: bool = False
+    resume_timestamp_skew_sec: int = 300
 
     @property
     def use_supabase(self) -> bool:
@@ -118,6 +121,13 @@ def load_settings() -> Settings:
         webhook_hmac_secret=os.getenv("GRAPHOPS_WEBHOOK_HMAC_SECRET", "").strip(),
         ip_salt=os.getenv("GRAPHOPS_IP_SALT", "graphops-local-dev-salt").strip(),
         allowed_origins=origins or ("http://localhost:3000",),
+        resume_hmac_secret=os.getenv("GRAPHOPS_RESUME_HMAC_SECRET", "").strip(),
+        require_resume_auth=os.getenv("GRAPHOPS_REQUIRE_RESUME_AUTH", "false").strip().lower()
+        in {"1", "true", "yes", "on"},
+        resume_timestamp_skew_sec=max(
+            30,
+            int(os.getenv("GRAPHOPS_RESUME_TIMESTAMP_SKEW_SEC", "300").strip() or "300"),
+        ),
     )
 
 

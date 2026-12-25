@@ -23,6 +23,8 @@ import {
 } from "@/lib/api";
 import { formatCents, humanizeLabel, shortId } from "@/lib/format";
 import type {
+  ActorType,
+  AuthorityRole,
   CheckpointView,
   HitlDecision,
   InterruptPayload,
@@ -97,6 +99,19 @@ function statusBadgeClass(status: string | undefined): string {
       return "border-[#f43f5e]/50 bg-[#f43f5e]/15 text-[#fda4af]";
     default:
       return "border-[#06b6d4]/40 bg-[#06b6d4]/10 text-[#67e8f9]";
+  }
+}
+
+function slaBadgeClass(slaState: string | undefined): string {
+  switch (slaState) {
+    case "breached":
+      return "border-[#f43f5e]/50 bg-[#f43f5e]/15 text-[#fda4af]";
+    case "at_risk":
+      return "border-[#f59e0b]/50 bg-[#f59e0b]/15 text-[#fcd34d]";
+    case "on_time":
+      return "border-[#10b981]/40 bg-[#10b981]/10 text-[#6ee7b7]";
+    default:
+      return "border-[#334155] bg-[#111827] text-[#cbd5e1]";
   }
 }
 
@@ -347,11 +362,16 @@ export default function StudioPage() {
     reviewer_name: string;
     reviewer_note: string;
     modified_amount_cents?: number;
+    actor_type: ActorType;
+    actor_id: string;
+    authority_role: AuthorityRole;
+    source_system: string;
   }) {
     if (!activeThread) return;
     setResuming(true);
     setNotice(null);
     const headCp = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1].checkpoint_id : null;
+    let streamError: string | null = null;
 
     try {
       await streamResumeThread(
@@ -377,7 +397,7 @@ export default function StudioPage() {
                 event: "node_complete",
                 summary:
                   node === "hitl_pause"
-                    ? `Reviewer selected ${humanizeLabel(payload.decision)}`
+                    ? `Reviewer selected ${humanizeLabel(payload.decision)} (${humanizeLabel(payload.authority_role)})`
                     : `Step ${String(d.step_count ?? "")} completed`,
                 durationMs: ms,
                 tone: node === "reject_case" ? "rose" : "emerald",
@@ -396,10 +416,15 @@ export default function StudioPage() {
               text: `Resumed thread completed (${humanizeLabel(thread.outcome)}).`,
             });
           } else if (evt.event === "error") {
-            setNotice({ kind: "error", text: String(d.detail ?? "Resume failed.") });
+            const statusCode = typeof d.status === "number" ? `HTTP ${d.status}: ` : "";
+            streamError = `${statusCode}${String(d.detail ?? "Resume failed.")}`;
+            setNotice({ kind: "error", text: streamError });
           }
         }
       );
+      if (streamError) {
+        throw new Error(streamError);
+      }
       fetchThreads()
         .then((list) => setRecentThreads(list.slice(0, 8)))
         .catch(() => {});
@@ -431,6 +456,7 @@ export default function StudioPage() {
 
   const headCheckpointId =
     checkpoints.length > 0 ? checkpoints[checkpoints.length - 1].checkpoint_id : null;
+  const latestState = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1].state : {};
 
   return (
     <div className="space-y-5">
@@ -492,7 +518,7 @@ export default function StudioPage() {
       />
 
       {selectedNode && (
-        <section className="surface-elevated rounded-lg p-3.5">
+        <section className="surface-elevated min-w-0 rounded-lg p-3.5">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="font-display text-sm font-semibold text-[#f8fafc]">
@@ -524,9 +550,9 @@ export default function StudioPage() {
         </section>
       )}
 
-      <div className="grid gap-5 lg:grid-cols-12">
+      <div className="grid min-w-0 gap-5 lg:grid-cols-12">
         {/* Left column: Scenario Composer & Recent Threads */}
-        <div className="space-y-4 lg:col-span-5">
+        <div className="min-w-0 space-y-4 lg:col-span-5">
           <form onSubmit={handleRun} className="surface-panel rounded-lg p-4">
             <div className="mb-3 flex items-center justify-between gap-2">
               <h2 className="font-display text-base font-semibold text-[#f8fafc]">
@@ -581,8 +607,8 @@ export default function StudioPage() {
               />
             </label>
 
-            <div className="mt-3 grid gap-3 sm:grid-cols-2">
-              <label className="block text-xs text-[#cbd5e1]">
+            <div className="mt-3 grid min-w-0 gap-3 sm:grid-cols-2">
+              <label className="block min-w-0 text-xs text-[#cbd5e1]">
                 <span className="mb-1 block font-medium">Order ID override</span>
                 <input
                   type="text"
@@ -659,15 +685,31 @@ export default function StudioPage() {
                       <p className="font-mono-tech text-[11px] text-[#94a3b8]">
                         {shortId(t.thread_id, 7)}
                         {t.order_id ? ` | ${t.order_id}` : ""}
+                        {t.status === "interrupted" && t.assigned_team
+                          ? ` | ${humanizeLabel(t.assigned_team)}`
+                          : ""}
                       </p>
                     </div>
-                    <span
-                      className={`nowrap-control rounded border px-1.5 py-0.5 text-[10px] font-medium ${statusBadgeClass(
-                        t.status
-                      )}`}
-                    >
-                      {humanizeLabel(t.status)}
-                    </span>
+                    <div className="flex shrink-0 flex-col items-end gap-1">
+                      <span
+                        className={`nowrap-control rounded border px-1.5 py-0.5 text-[10px] font-medium ${statusBadgeClass(
+                          t.status
+                        )}`}
+                      >
+                        {humanizeLabel(t.status)}
+                      </span>
+                      {t.status === "interrupted" &&
+                        t.sla_status?.sla_state &&
+                        ["on_time", "at_risk", "breached"].includes(t.sla_status.sla_state) && (
+                          <span
+                            className={`nowrap-control rounded border px-1.5 py-0.5 text-[10px] font-medium ${slaBadgeClass(
+                              t.sla_status.sla_state
+                            )}`}
+                          >
+                            SLA {humanizeLabel(t.sla_status.sla_state)}
+                          </span>
+                        )}
+                    </div>
                   </button>
                 ))}
               </div>
@@ -676,7 +718,7 @@ export default function StudioPage() {
         </div>
 
         {/* Right column: Interrupt Gate, SSE Timeline, Hybrid RAG, Tool Log, Final Summary */}
-        <div className="space-y-4 lg:col-span-7">
+        <div className="min-w-0 space-y-4 lg:col-span-7">
           {pendingInterrupt && activeThread && (
             <InterruptPanel
               interrupt={pendingInterrupt}
@@ -708,6 +750,35 @@ export default function StudioPage() {
               <p className="text-sm leading-relaxed text-[#e2e8f0]">
                 {activeThread.final_response}
               </p>
+              {Boolean(latestState.hitl_reviewer || latestState.hitl_authority_role) && (
+                <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-[#1e293b] pt-2.5 text-[11px] text-[#94a3b8]">
+                  {Boolean(latestState.hitl_reviewer) && (
+                    <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 text-[#cbd5e1]">
+                      Reviewer: {String(latestState.hitl_reviewer)}
+                    </span>
+                  )}
+                  {Boolean(latestState.hitl_authority_role) && (
+                    <span className="nowrap-control rounded border border-[#06b6d4]/35 bg-[#0b1120] px-2 py-0.5 text-[#a5f3fc]">
+                      Role: {humanizeLabel(String(latestState.hitl_authority_role))}
+                    </span>
+                  )}
+                  {Boolean(latestState.hitl_actor_type) && (
+                    <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 text-[#cbd5e1]">
+                      {humanizeLabel(String(latestState.hitl_actor_type))}
+                    </span>
+                  )}
+                  {Boolean(latestState.hitl_source_system) && (
+                    <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 text-[#cbd5e1]">
+                      {humanizeLabel(String(latestState.hitl_source_system))}
+                    </span>
+                  )}
+                  {Boolean(latestState.hitl_auth_method) && (
+                    <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 font-mono-tech text-[#cbd5e1]">
+                      {humanizeLabel(String(latestState.hitl_auth_method))}
+                    </span>
+                  )}
+                </div>
+              )}
             </section>
           )}
 
@@ -752,7 +823,7 @@ export default function StudioPage() {
           </section>
 
           {clauses.length > 0 && (
-            <section className="surface-panel rounded-lg p-4">
+            <section className="surface-panel min-w-0 rounded-lg p-4">
               <h2 className="mb-2.5 font-display text-base font-semibold text-[#f8fafc]">
                 Hybrid Policy RAG Citations (RRF k=60)
               </h2>
@@ -762,7 +833,7 @@ export default function StudioPage() {
                     key={c.policy_code}
                     className="rounded-md border border-[#1e293b] bg-[#0b1120] p-3"
                   >
-                    <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                    <div className="mb-1 flex min-w-0 flex-wrap items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2">
                         <span className="nowrap-control rounded border border-[#06b6d4]/40 bg-[#06b6d4]/10 px-1.5 py-0.5 font-mono-tech text-[11px] font-semibold text-[#67e8f9]">
                           {c.policy_code}
@@ -771,7 +842,7 @@ export default function StudioPage() {
                           {c.title}
                         </h3>
                       </div>
-                      <span className="nowrap-control font-mono-tech text-[11px] text-[#94a3b8]">
+                      <span className="font-mono-tech text-[11px] text-[#94a3b8]">
                         RRF {c.rrf_score.toFixed(4)} | cos {c.cosine_score.toFixed(2)} | v#
                         {c.vector_pos ?? "-"} f#{c.fts_pos ?? "-"}
                       </span>
@@ -795,10 +866,10 @@ export default function StudioPage() {
                 {observations.map((obs, idx) => (
                   <div
                     key={`${obs.tool_name}-${idx}`}
-                    className="rounded-md border border-[#1e293b] bg-[#0b1120] p-2.5 text-xs"
+                    className="min-w-0 rounded-md border border-[#1e293b] bg-[#0b1120] p-2.5 text-xs"
                   >
-                    <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-mono-tech font-semibold text-[#f8fafc]">
+                    <div className="mb-1 flex min-w-0 flex-wrap items-center justify-between gap-2">
+                      <span className="break-all font-mono-tech font-semibold text-[#f8fafc] sm:break-normal">
                         {obs.tool_name}
                       </span>
                       <span className="nowrap-control font-mono-tech text-[11px] text-[#94a3b8]">

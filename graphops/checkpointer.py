@@ -17,6 +17,7 @@ from langgraph.checkpoint.base import (
     get_checkpoint_id,
 )
 
+from graphops.authority import CURRENT_SCHEMA_VERSION, upcast_checkpoint_state
 from graphops.config import DEFAULT_DEMO_WORKSPACE
 from graphops.state import StateDelta
 from graphops.store import GraphOpsStore
@@ -92,6 +93,11 @@ class GraphOpsCheckpointSaver(BaseCheckpointSaver):
         checkpoint: Checkpoint = _decode_typed(
             self.serde, str(row["checkpoint_type"]), str(row["checkpoint_b64"])
         )
+        if isinstance(checkpoint, dict) and isinstance(checkpoint.get("channel_values"), dict):
+            checkpoint = {
+                **checkpoint,
+                "channel_values": upcast_checkpoint_state(checkpoint["channel_values"]),
+            }
         metadata: CheckpointMetadata = _decode_typed(
             self.serde, str(row["metadata_type"]), str(row["metadata_b64"])
         )
@@ -197,6 +203,7 @@ class GraphOpsCheckpointSaver(BaseCheckpointSaver):
 
         channel_values = checkpoint.get("channel_values") or {}
         state_json = _sanitize_for_json(channel_values)
+        state_json["schema_version"] = CURRENT_SCHEMA_VERSION
         visited = state_json.get("visited_nodes") or []
         if isinstance(visited, list) and visited:
             node_name = str(visited[-1])
@@ -208,8 +215,10 @@ class GraphOpsCheckpointSaver(BaseCheckpointSaver):
         if isinstance(state_json.get("pending_interrupt"), dict):
             pending_interrupt = state_json.get("pending_interrupt")
 
+        stamped_metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        stamped_metadata.setdefault("schema_version", CURRENT_SCHEMA_VERSION)
         cp_type, cp_b64 = _encode_typed(self.serde, checkpoint)
-        meta_type, meta_b64 = _encode_typed(self.serde, metadata)
+        meta_type, meta_b64 = _encode_typed(self.serde, stamped_metadata)
 
         self.store.put_checkpoint(
             workspace_id=workspace_id,

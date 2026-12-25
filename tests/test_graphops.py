@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from graphops import server as server_mod
+from graphops.authority import sign_inbound_hmac, upcast_checkpoint_state
 from graphops.config import Settings
 from graphops.graph import GraphOpsEngine
 from graphops.rag import retrieve_policy_clauses
@@ -418,3 +423,437 @@ def test_fastapi_endpoints_and_sse() -> None:
 
     # Cleanup thread
     assert client.delete(f"/api/threads/{tid}", headers=headers).status_code == 200
+
+
+def test_pause_routing_and_sla_assignment(tmp_path: Path) -> None:
+    engine = _make_engine(tmp_path)
+    now = datetime.now(UTC)
+
+    vip = engine.run_thread_sync(
+        workspace_id="ws_route",
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    assert vip["pending_interrupt"]["assigned_team"] == "operations_leads"
+    assert vip["pending_interrupt"]["required_authority_role"] == "ops_lead"
+    vip_due = datetime.fromisoformat(vip["pending_interrupt"]["sla_due_at"])
+    assert vip_due > now
+
+    late = engine.run_thread_sync(
+        workspace_id="ws_route",
+        message="Requesting a $74.00 refund for order #ORD-7734 delivered 41 days ago.",
+    )
+    assert late["pending_interrupt"]["assigned_team"] == "support_ops"
+    assert late["pending_interrupt"]["required_authority_role"] == "support_l2"
+    late_due = datetime.fromisoformat(late["pending_interrupt"]["sla_due_at"])
+    assert late_due > now
+
+    ent = engine.run_thread_sync(
+        workspace_id="ws_route",
+        message="Under SLA-P1-CREDIT, Northstar requests a $125.00 billing dispute credit for order #ORD-6509.",
+    )
+    assert ent["pending_interrupt"]["assigned_team"] == "finance_approvals"
+    assert ent["pending_interrupt"]["required_authority_role"] == "finance_controller"
+    ent_due = datetime.fromisoformat(ent["pending_interrupt"]["sla_due_at"])
+    assert ent_due > now
+
+
+def test_authority_denial_preserves_interrupted_checkpoint(tmp_path: Path) -> None:
+    engine = _make_engine(tmp_path)
+    paused = engine.run_thread_sync(
+        workspace_id="ws_auth_deny",
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid = paused["thread"]["thread_id"]
+    assert paused["thread"]["status"] == "interrupted"
+
+    with pytest.raises(PermissionError, match="support_l2"):
+        engine.resume_thread_sync(
+            workspace_id="ws_auth_deny",
+            thread_id=tid,
+            decision="approved",
+            reviewer_name="Tier 2 Agent",
+            authority_role="support_l2",
+            actor_type="human_user",
+            source_system="studio_ui",
+        )
+
+    with pytest.raises(PermissionError, match="external_agent"):
+        engine.resume_thread_sync(
+            workspace_id="ws_auth_deny",
+            thread_id=tid,
+            decision="approved",
+            reviewer_name="Peer Bot",
+            authority_role="external_agent",
+            actor_type="external_agent",
+            source_system="peer_agent",
+        )
+
+    # Verify thread remained interrupted after denied attempts
+    still_paused = engine.get_thread_detail("ws_auth_deny", tid)
+    assert still_paused["thread"]["status"] == "interrupted"
+
+    # Authorized ops_lead resumes the exact same checkpoint
+    resumed = engine.resume_thread_sync(
+        workspace_id="ws_auth_deny",
+        thread_id=tid,
+        decision="approved",
+        reviewer_name="Ops Manager",
+        authority_role="ops_lead",
+        actor_type="human_user",
+        source_system="studio_ui",
+    )
+    assert resumed["thread"]["status"] == "completed"
+    assert resumed["thread"]["outcome"] == "approved"
+    assert resumed["checkpoints"][-1]["state"]["hitl_authority_role"] == "ops_lead"
+    assert resumed["checkpoints"][-1]["state"]["hitl_auth_method"] == "studio_role_selector"
+
+
+def test_signed_callback_hmac_resume_and_replay_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "test-hmac-callback-secret-v11"
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "hmac_cb.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+        resume_hmac_secret=secret,
+        require_resume_auth=False,
+        resume_timestamp_skew_sec=300,
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    client = TestClient(fastapi_app)
+    headers = {"X-Workspace-Id": "ws_hmac_cb"}
+    created = client.post(
+        "/api/threads",
+        headers=headers,
+        json={"message": "Order #ORD-8841 arrived damaged on day 9, issue a $180 refund."},
+    )
+    tid = created.json()["thread"]["thread_id"]
+
+    now_ts = int(time.time())
+    payload = {
+        "decision": "approved",
+        "reviewer_name": "n8n Escalation Bot",
+        "reviewer_note": "Approved via signed workflow.",
+        "actor_type": "webhook_callback",
+        "actor_id": "n8n:ops-approver-1",
+        "authority_role": "ops_lead",
+        "source_system": "n8n_workflow",
+        "delegated_by": "elena.vance@example.com",
+    }
+    raw_body = json.dumps(payload).encode("utf-8")
+
+    # 1. Invalid signature -> 401
+    bad_sig = client.post(
+        f"/api/threads/{tid}/resume/callback",
+        headers={
+            **headers,
+            "Content-Type": "application/json",
+            "X-GraphOps-Timestamp": str(now_ts),
+            "X-GraphOps-Signature-256": "sha256=" + "0" * 64,
+        },
+        content=raw_body,
+    )
+    assert bad_sig.status_code == 401
+
+    # 2. Expired timestamp (> 300s) -> 401
+    stale_ts = now_ts - 600
+    stale_resp = client.post(
+        f"/api/threads/{tid}/resume/callback",
+        headers={
+            **headers,
+            "Content-Type": "application/json",
+            "X-GraphOps-Timestamp": str(stale_ts),
+            "X-GraphOps-Signature-256": sign_inbound_hmac(raw_body, stale_ts, secret),
+        },
+        content=raw_body,
+    )
+    assert stale_resp.status_code == 401
+
+    # 3. Valid HMAC with insufficient role -> 403
+    low_payload = {**payload, "authority_role": "support_l2", "actor_type": "external_agent"}
+    low_body = json.dumps(low_payload).encode("utf-8")
+    low_resp = client.post(
+        f"/api/threads/{tid}/resume/callback",
+        headers={
+            **headers,
+            "Content-Type": "application/json",
+            "X-GraphOps-Timestamp": str(now_ts),
+            "X-GraphOps-Signature-256": sign_inbound_hmac(low_body, now_ts, secret),
+        },
+        content=low_body,
+    )
+    assert low_resp.status_code == 403
+
+    # 4. Valid HMAC with ops_lead role -> 200
+    ok_resp = client.post(
+        f"/api/threads/{tid}/resume/callback",
+        headers={
+            **headers,
+            "Content-Type": "application/json",
+            "X-GraphOps-Timestamp": str(now_ts),
+            "X-GraphOps-Signature-256": sign_inbound_hmac(raw_body, now_ts, secret),
+        },
+        content=raw_body,
+    )
+    assert ok_resp.status_code == 200
+    final_state = ok_resp.json()["checkpoints"][-1]["state"]
+    assert final_state["hitl_auth_method"] == "hmac_sha256"
+    assert final_state["hitl_actor_type"] == "webhook_callback"
+    assert final_state["hitl_source_system"] == "n8n_workflow"
+    assert final_state["hitl_delegated_by"] == "elena.vance@example.com"
+
+
+def test_fork_clears_authority_and_sla_metadata(tmp_path: Path) -> None:
+    engine = _make_engine(tmp_path)
+    src = engine.run_thread_sync(
+        workspace_id="ws_fork_clear",
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid = src["thread"]["thread_id"]
+    completed = engine.resume_thread_sync(
+        workspace_id="ws_fork_clear",
+        thread_id=tid,
+        decision="approved",
+        reviewer_name="Ops Lead",
+        authority_role="ops_lead",
+        actor_type="human_user",
+        actor_id="ops:1",
+        source_system="studio_ui",
+        delegated_by="vp.ops",
+    )
+    assert completed["checkpoints"][-1]["state"]["hitl_authority_role"] == "ops_lead"
+
+    lookup_cp = next(cp for cp in completed["checkpoints"] if cp["node_name"] == "tool_lookup")
+    forked = engine.fork_thread(
+        workspace_id="ws_fork_clear",
+        source_thread_id=tid,
+        checkpoint_id=lookup_cp["checkpoint_id"],
+        patch={"requested_amount_cents": 4_000, "customer_tier_override": "plus"},
+        title="Cleared Authority Fork",
+    )
+    f_state = forked["checkpoints"][-1]["state"]
+    assert forked["thread"]["outcome"] == "auto_approved"
+    assert f_state.get("hitl_authority_role") is None
+    assert f_state.get("hitl_actor_id") is None
+    assert f_state.get("hitl_auth_method") is None
+    assert f_state.get("hitl_delegated_by") is None
+    assert f_state.get("assigned_team") is None
+    assert f_state.get("sla_due_at") is None
+
+
+def test_csv_export_neutralizes_new_authority_columns() -> None:
+    client = TestClient(fastapi_app)
+    headers = {"X-Workspace-Id": "ws_csv_v11"}
+    created = client.post(
+        "/api/threads",
+        headers=headers,
+        json={"message": "Order #ORD-8841 arrived damaged on day 9, issue a $180 refund."},
+    )
+    tid = created.json()["thread"]["thread_id"]
+    resumed = client.post(
+        f"/api/threads/{tid}/resume",
+        headers=headers,
+        json={
+            "decision": "approved",
+            "reviewer_name": "=CMD|calc",
+            "actor_id": "+1+1",
+            "delegated_by": "@evil()",
+            "authority_role": "ops_lead",
+            "source_system": "studio_ui",
+        },
+    )
+    assert resumed.status_code == 200
+    csv_resp = client.get(f"/api/threads/{tid}/export?format=csv", headers=headers)
+    assert csv_resp.status_code == 200
+    for col in (
+        "assigned_team",
+        "required_authority_role",
+        "hitl_authority_role",
+        "hitl_actor_type",
+        "hitl_actor_id",
+        "hitl_source_system",
+        "hitl_auth_method",
+        "hitl_delegated_by",
+        "sla_due_at",
+    ):
+        assert col in csv_resp.text
+    assert "'=CMD|calc" in csv_resp.text
+    assert "'+1+1" in csv_resp.text
+    assert "'@evil()" in csv_resp.text
+    client.delete(f"/api/threads/{tid}", headers=headers)
+
+
+def test_order_drift_blocks_stale_resume_with_409(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "drift.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    ws = "ws_order_drift"
+    paused = test_engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid = paused["thread"]["thread_id"]
+    orig_order = test_store.get_order(ws, "ORD-8841")
+    assert orig_order is not None
+
+    # Mutate underlying order to disputed while thread sits paused
+    mutated = orig_order.model_copy(update={"status": "disputed"})
+    test_store.upsert_order(ws, mutated)
+
+    # Approved and modified resumes must be blocked with RuntimeError / HTTP 409
+    with pytest.raises(RuntimeError, match="drift"):
+        test_engine.resume_thread_sync(
+            workspace_id=ws,
+            thread_id=tid,
+            decision="approved",
+            reviewer_name="Ops Lead",
+            authority_role="ops_lead",
+        )
+
+    client = TestClient(fastapi_app)
+    resp_409 = client.post(
+        f"/api/threads/{tid}/resume",
+        headers={"X-Workspace-Id": ws},
+        json={
+            "decision": "modified",
+            "reviewer_name": "Ops Lead",
+            "authority_role": "ops_lead",
+            "modified_amount_cents": 9_000,
+        },
+    )
+    assert resp_409.status_code == 409
+    assert "drift" in resp_409.json()["detail"].lower()
+    assert test_engine.get_thread_detail(ws, tid)["thread"]["status"] == "interrupted"
+
+    # Fork from tool_lookup re-evaluates against live disputed order -> finance_approvals
+    lookup_cp = next(cp for cp in paused["checkpoints"] if cp["node_name"] == "tool_lookup")
+    forked = test_engine.fork_thread(
+        workspace_id=ws,
+        source_thread_id=tid,
+        checkpoint_id=lookup_cp["checkpoint_id"],
+        patch={"order_id": "ORD-8841"},
+    )
+    assert forked["pending_interrupt"]["assigned_team"] == "finance_approvals"
+    assert forked["pending_interrupt"]["required_authority_role"] == "finance_controller"
+
+    # Rejecting the original stale thread is permitted ($0 disbursed)
+    rejected = test_engine.resume_thread_sync(
+        workspace_id=ws,
+        thread_id=tid,
+        decision="rejected",
+        reviewer_name="Ops Lead",
+        authority_role="ops_lead",
+        reviewer_note="Order became disputed while paused.",
+    )
+    assert rejected["thread"]["status"] == "completed"
+    assert rejected["thread"]["outcome"] == "rejected"
+
+
+def test_legacy_v1_checkpoint_upcasts_cleanly(tmp_path: Path) -> None:
+    # Pure upcaster leaves input intact and fills safe v1 defaults
+    raw_v1 = {"thread_id": "thr_old", "user_message": "Refund $180", "order_id": "ORD-8841"}
+    upcast = upcast_checkpoint_state(raw_v1)
+    assert "schema_version" not in raw_v1
+    assert upcast["schema_version"] == 1
+    assert upcast["assigned_team"] is None
+    assert upcast["hitl_authority_role"] is None
+    assert upcast["order_state_hash"] is None
+
+    engine = _make_engine(tmp_path)
+    ws = "ws_v1_upcast"
+    paused = engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid = paused["thread"]["thread_id"]
+    rows = engine.store.list_checkpoints(ws, tid, "", limit=200)
+    head = rows[-1]
+
+    # Strip v1.1 fields from persisted head state_json to simulate an old v1 row
+    legacy_state = dict(head["state_json"])
+    for key in (
+        "schema_version",
+        "order_state_hash",
+        "assigned_team",
+        "required_authority_role",
+        "sla_due_at",
+        "escalation_target_team",
+        "hitl_authority_role",
+        "hitl_actor_type",
+        "hitl_actor_id",
+        "hitl_source_system",
+        "hitl_auth_method",
+        "hitl_delegated_by",
+        "hitl_resumed_at",
+    ):
+        legacy_state.pop(key, None)
+
+    engine.store.put_checkpoint(
+        workspace_id=ws,
+        thread_id=tid,
+        checkpoint_ns=str(head["checkpoint_ns"] or ""),
+        checkpoint_id=str(head["checkpoint_id"]),
+        parent_checkpoint_id=head["parent_checkpoint_id"],
+        node_name=str(head["node_name"]),
+        step_index=int(head["step_index"]),
+        checkpoint_type=str(head["checkpoint_type"]),
+        checkpoint_b64=str(head["checkpoint_b64"]),
+        metadata_type=str(head["metadata_type"]),
+        metadata_b64=str(head["metadata_b64"]),
+        state_json=legacy_state,
+        pending_interrupt=head["pending_interrupt"],
+        duration_ms=int(head["duration_ms"] or 0),
+    )
+
+    detail = engine.get_thread_detail(ws, tid)
+    assert detail["latest_state"]["schema_version"] == 1
+    assert detail["latest_state"]["assigned_team"] is None
+    assert detail["latest_state"]["order_state_hash"] is None
+
+    tup = engine.checkpointer.get_tuple(
+        {"configurable": {"workspace_id": ws, "thread_id": tid, "checkpoint_ns": ""}}
+    )
+    assert tup is not None
+    assert "assigned_team" in tup.checkpoint["channel_values"]
+
+    resumed = engine.resume_thread_sync(ws, tid, "approved", "Legacy Operator")
+    assert resumed["thread"]["status"] == "completed"
+    assert resumed["checkpoints"][-1]["state"]["hitl_auth_method"] == "legacy_unverified"

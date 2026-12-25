@@ -52,6 +52,26 @@ export function humanizeLabel(raw: string | null | undefined): string {
     plus: "Plus",
     vip: "VIP",
     enterprise: "Enterprise",
+    support_ops: "Support Ops",
+    operations_leads: "Operations Leads",
+    finance_approvals: "Finance Approvals",
+    risk_and_legal_ops: "Risk & Legal Ops",
+    external_agent: "External Agent",
+    support_l2: "Support L2",
+    ops_lead: "Ops Lead",
+    finance_controller: "Finance Controller",
+    human_user: "Human User",
+    webhook_callback: "Webhook Callback",
+    hmac_sha256: "HMAC-SHA256",
+    studio_role_selector: "Studio Role",
+    legacy_unverified: "Legacy Unverified",
+    studio_ui: "Studio UI",
+    slack_bridge: "Slack Bridge",
+    n8n_workflow: "n8n Workflow",
+    peer_agent: "Peer Agent",
+    on_time: "On Time",
+    at_risk: "At Risk",
+    breached: "Breached",
   };
   if (map[raw]) return map[raw];
   return raw
@@ -75,4 +95,20 @@ export function formatRelativeTime(iso: string | null | undefined): string {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+export function formatSlaRemaining(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) {
+    return "";
+  }
+  if (seconds <= 0) {
+    const overdueMin = Math.max(1, Math.ceil(Math.abs(seconds) / 60));
+    if (overdueMin < 60) return `${overdueMin}m overdue`;
+    return `${Math.floor(overdueMin / 60)}h ${overdueMin % 60}m overdue`;
+  }
+  const totalMin = Math.ceil(seconds / 60);
+  if (totalMin < 60) return `${totalMin}m left`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return m > 0 ? `${h}h ${m}m left` : `${h}h left`;
 }

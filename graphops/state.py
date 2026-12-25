@@ -17,6 +17,10 @@ HitlDecisionType = Literal["approved", "rejected", "modified"]
 ThreadStatusType = Literal["running", "interrupted", "completed", "failed"]
 CustomerTierType = Literal["standard", "plus", "vip", "enterprise"]
 OrderStatusType = Literal["delivered", "in_transit", "delayed", "disputed", "refunded"]
+ActorType = Literal["human_user", "external_agent", "webhook_callback"]
+AuthorityRoleType = Literal["external_agent", "support_l2", "ops_lead", "finance_controller"]
+AuthMethodType = Literal["hmac_sha256", "studio_role_selector", "legacy_unverified"]
+TeamQueueType = Literal["support_ops", "operations_leads", "finance_approvals", "risk_and_legal_ops"]
 
 
 class PolicyCitation(BaseModel):
@@ -87,12 +91,14 @@ class ScenarioPreset(BaseModel):
 
 
 class AgentState(TypedDict, total=False):
+    schema_version: int
     thread_id: str
     workspace_id: str
     user_message: str
     intent: IntentType
     order_id: str | None
     order_snapshot: dict[str, Any] | None
+    order_state_hash: str | None
     customer_tier_override: CustomerTierType | None
     policy_override_note: str | None
     requested_amount_cents: int
@@ -103,9 +109,20 @@ class AgentState(TypedDict, total=False):
     risk_reasons: list[str]
     hitl_required: bool
     hitl_reason: str | None
+    assigned_team: TeamQueueType | None
+    required_authority_role: AuthorityRoleType | None
+    sla_due_at: str | None
+    escalation_target_team: str | None
     hitl_decision: HitlDecisionType | None
     hitl_reviewer: str | None
     hitl_note: str | None
+    hitl_actor_type: ActorType | None
+    hitl_actor_id: str | None
+    hitl_authority_role: AuthorityRoleType | None
+    hitl_source_system: str | None
+    hitl_auth_method: AuthMethodType | None
+    hitl_delegated_by: str | None
+    hitl_resumed_at: str | None
     execution_mode: str
     rate_limited: bool
     next_node: str
@@ -176,6 +193,11 @@ class ResumeThreadRequest(BaseModel):
     reviewer_note: str | None = Field(default="", max_length=500)
     modified_amount_cents: int | None = Field(default=None, ge=0, le=500_000)
     expected_checkpoint_id: str | None = Field(default=None, max_length=120)
+    actor_type: ActorType | None = None
+    actor_id: str | None = Field(default=None, max_length=80)
+    authority_role: AuthorityRoleType | None = None
+    source_system: str | None = Field(default="studio_ui", max_length=40)
+    delegated_by: str | None = Field(default=None, max_length=80)
 
     @field_validator("reviewer_name")
     @classmethod
@@ -183,6 +205,27 @@ class ResumeThreadRequest(BaseModel):
         s = v.strip()
         if len(s) < 2:
             raise ValueError("Reviewer name must contain at least 2 characters.")
+        return s
+
+
+class SignedResumeCallbackRequest(BaseModel):
+    decision: HitlDecisionType
+    reviewer_name: str = Field(min_length=2, max_length=80)
+    reviewer_note: str | None = Field(default="", max_length=500)
+    modified_amount_cents: int | None = Field(default=None, ge=0, le=500_000)
+    expected_checkpoint_id: str | None = Field(default=None, max_length=120)
+    actor_type: ActorType
+    actor_id: str = Field(min_length=2, max_length=80)
+    authority_role: AuthorityRoleType
+    source_system: str = Field(min_length=2, max_length=40)
+    delegated_by: str | None = Field(default=None, max_length=80)
+
+    @field_validator("reviewer_name", "actor_id", "source_system")
+    @classmethod
+    def strip_required_str(cls, v: str) -> str:
+        s = v.strip()
+        if len(s) < 2:
+            raise ValueError("Field must contain at least 2 characters.")
         return s
 
 
