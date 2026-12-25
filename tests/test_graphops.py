@@ -11,9 +11,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from graphops import server as server_mod
-from graphops.authority import sign_inbound_hmac, upcast_checkpoint_state
+from graphops.authority import (
+    AUTHORITY_POLICY_VERSION,
+    ROLE_MAX_PAYOUT_CENTS,
+    sign_inbound_hmac,
+    upcast_checkpoint_state,
+)
 from graphops.config import Settings
-from graphops.graph import GraphOpsEngine
+from graphops.graph import GRAPH_TOPOLOGY_VERSION, GraphOpsEngine
 from graphops.rag import retrieve_policy_clauses
 from graphops.server import app as fastapi_app
 from graphops.store import SqliteWalStore
@@ -857,3 +862,266 @@ def test_legacy_v1_checkpoint_upcasts_cleanly(tmp_path: Path) -> None:
     resumed = engine.resume_thread_sync(ws, tid, "approved", "Legacy Operator")
     assert resumed["thread"]["status"] == "completed"
     assert resumed["checkpoints"][-1]["state"]["hitl_auth_method"] == "legacy_unverified"
+
+
+def test_authority_policy_snapshot_frozen_in_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "snap_v12.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    ws = "ws_snap_v12"
+    paused = test_engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid = paused["thread"]["thread_id"]
+    assert paused["checkpoints"][-1]["state"]["graph_version"] == GRAPH_TOPOLOGY_VERSION
+
+    resumed = test_engine.resume_thread_sync(
+        workspace_id=ws,
+        thread_id=tid,
+        decision="approved",
+        reviewer_name="Ops Lead",
+        authority_role="ops_lead",
+        actor_type="human_user",
+        source_system="studio_ui",
+    )
+    final_state = resumed["checkpoints"][-1]["state"]
+    assert final_state["authority_policy_version"] == AUTHORITY_POLICY_VERSION
+    assert final_state["hitl_role_cap_cents"] == ROLE_MAX_PAYOUT_CENTS["ops_lead"] == 50_000
+    snap = final_state["hitl_policy_eval_snapshot"]
+    assert snap["authority_policy_version"] == AUTHORITY_POLICY_VERSION
+    assert snap["caller_role"] == "ops_lead"
+    assert snap["caller_role_cap_cents"] == 50_000
+    assert snap["required_role"] == "ops_lead"
+    assert snap["evaluated_amount_cents"] == 18_000
+
+    # Mutate live threshold table in memory; historical checkpoint snapshot must remain frozen
+    monkeypatch.setitem(ROLE_MAX_PAYOUT_CENTS, "ops_lead", 25_000)
+    reloaded = test_engine.get_thread_detail(ws, tid)["latest_state"]
+    assert reloaded["hitl_role_cap_cents"] == 50_000
+    assert reloaded["hitl_policy_eval_snapshot"]["caller_role_cap_cents"] == 50_000
+
+    client = TestClient(fastapi_app)
+    json_export = client.get(f"/api/threads/{tid}/export?format=json", headers={"X-Workspace-Id": ws})
+    assert json_export.status_code == 200
+    assert json_export.json()["latest_state"]["authority_policy_version"] == AUTHORITY_POLICY_VERSION
+    assert json_export.json()["latest_state"]["hitl_role_cap_cents"] == 50_000
+
+    csv_export = client.get(f"/api/threads/{tid}/export?format=csv", headers={"X-Workspace-Id": ws})
+    assert csv_export.status_code == 200
+    for col in ("graph_version", "authority_policy_version", "hitl_role_cap_cents"):
+        assert col in csv_export.text
+    assert AUTHORITY_POLICY_VERSION in csv_export.text
+    assert "50000" in csv_export.text
+
+
+def test_on_behalf_of_alias_normalizes_to_hitl_delegated_by(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "test-v12-on-behalf-secret"
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "obo_cb.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+        resume_hmac_secret=secret,
+        require_resume_auth=False,
+        resume_timestamp_skew_sec=300,
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    client = TestClient(fastapi_app)
+    headers = {"X-Workspace-Id": "ws_obo_v12"}
+    created = client.post(
+        "/api/threads",
+        headers=headers,
+        json={"message": "Order #ORD-8841 arrived damaged on day 9, issue a $180 refund."},
+    )
+    tid = created.json()["thread"]["thread_id"]
+
+    now_ts = int(time.time())
+    payload = {
+        "decision": "approved",
+        "reviewer_name": "Delegate Bot",
+        "actor_type": "webhook_callback",
+        "actor_id": "slack:delegate-1",
+        "authority_role": "ops_lead",
+        "source_system": "slack_bridge",
+        "on_behalf_of": "vp.finance@acme.test",
+    }
+    raw_body = json.dumps(payload).encode("utf-8")
+    resp = client.post(
+        f"/api/threads/{tid}/resume/callback",
+        headers={
+            **headers,
+            "Content-Type": "application/json",
+            "X-GraphOps-Timestamp": str(now_ts),
+            "X-GraphOps-Signature-256": sign_inbound_hmac(raw_body, now_ts, secret),
+        },
+        content=raw_body,
+    )
+    assert resp.status_code == 200
+    assert resp.json()["checkpoints"][-1]["state"]["hitl_delegated_by"] == "vp.finance@acme.test"
+
+
+def test_graph_topology_mismatch_blocks_incompatible_resume_with_409(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "topo_v12.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    ws = "ws_topo_v12"
+    paused = test_engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid = paused["thread"]["thread_id"]
+    head = test_store.list_checkpoints(ws, tid, "", limit=200)[-1]
+    outdated_state = {**head["state_json"], "graph_version": "graph-v1-outdated999"}
+    test_store.put_checkpoint(
+        workspace_id=ws,
+        thread_id=tid,
+        checkpoint_ns=str(head["checkpoint_ns"] or ""),
+        checkpoint_id=str(head["checkpoint_id"]),
+        parent_checkpoint_id=head["parent_checkpoint_id"],
+        node_name=str(head["node_name"]),
+        step_index=int(head["step_index"]),
+        checkpoint_type=str(head["checkpoint_type"]),
+        checkpoint_b64=str(head["checkpoint_b64"]),
+        metadata_type=str(head["metadata_type"]),
+        metadata_b64=str(head["metadata_b64"]),
+        state_json=outdated_state,
+        pending_interrupt=head["pending_interrupt"],
+        duration_ms=int(head["duration_ms"] or 0),
+    )
+
+    client = TestClient(fastapi_app)
+    blocked = client.post(
+        f"/api/threads/{tid}/resume",
+        headers={"X-Workspace-Id": ws},
+        json={"decision": "approved", "reviewer_name": "Ops Lead", "authority_role": "ops_lead"},
+    )
+    assert blocked.status_code == 409
+    assert "topology changed" in blocked.json()["detail"].lower()
+    assert test_engine.get_thread_detail(ws, tid)["thread"]["status"] == "interrupted"
+
+    lookup_cp = next(cp for cp in paused["checkpoints"] if cp["node_name"] == "tool_lookup")
+    forked = test_engine.fork_thread(
+        workspace_id=ws,
+        source_thread_id=tid,
+        checkpoint_id=lookup_cp["checkpoint_id"],
+        patch={"requested_amount_cents": 4_000, "customer_tier_override": "plus"},
+        title="Upgraded Topology Fork",
+    )
+    f_state = forked["checkpoints"][-1]["state"]
+    assert forked["thread"]["status"] == "completed"
+    assert forked["thread"]["outcome"] == "auto_approved"
+    assert f_state["graph_version"] == GRAPH_TOPOLOGY_VERSION
+    assert f_state["authority_policy_version"] is None
+    assert f_state["hitl_role_cap_cents"] is None
+    assert f_state["hitl_policy_eval_snapshot"] is None
+
+
+def test_v2_checkpoint_without_v3_snapshot_fields_upcasts_cleanly(tmp_path: Path) -> None:
+    engine = _make_engine(tmp_path)
+    ws = "ws_v2_to_v3"
+    paused = engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid = paused["thread"]["thread_id"]
+    head = engine.store.list_checkpoints(ws, tid, "", limit=200)[-1]
+
+    v2_state = dict(head["state_json"])
+    v2_state["schema_version"] = 2
+    for key in (
+        "graph_version",
+        "authority_policy_version",
+        "hitl_role_cap_cents",
+        "hitl_policy_eval_snapshot",
+    ):
+        v2_state.pop(key, None)
+
+    engine.store.put_checkpoint(
+        workspace_id=ws,
+        thread_id=tid,
+        checkpoint_ns=str(head["checkpoint_ns"] or ""),
+        checkpoint_id=str(head["checkpoint_id"]),
+        parent_checkpoint_id=head["parent_checkpoint_id"],
+        node_name=str(head["node_name"]),
+        step_index=int(head["step_index"]),
+        checkpoint_type=str(head["checkpoint_type"]),
+        checkpoint_b64=str(head["checkpoint_b64"]),
+        metadata_type=str(head["metadata_type"]),
+        metadata_b64=str(head["metadata_b64"]),
+        state_json=v2_state,
+        pending_interrupt=head["pending_interrupt"],
+        duration_ms=int(head["duration_ms"] or 0),
+    )
+
+    detail = engine.get_thread_detail(ws, tid)
+    assert detail["latest_state"]["schema_version"] == 2
+    assert detail["latest_state"]["graph_version"] is None
+    assert detail["latest_state"]["authority_policy_version"] is None
+    assert detail["latest_state"]["hitl_role_cap_cents"] is None
+    assert detail["latest_state"]["hitl_policy_eval_snapshot"] is None
+
+    resumed = engine.resume_thread_sync(ws, tid, "approved", "Ops Lead", authority_role="ops_lead")
+    assert resumed["thread"]["status"] == "completed"
+    final_state = resumed["checkpoints"][-1]["state"]
+    assert final_state["authority_policy_version"] == AUTHORITY_POLICY_VERSION
+    assert final_state["hitl_role_cap_cents"] == 50_000

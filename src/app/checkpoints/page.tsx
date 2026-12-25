@@ -328,6 +328,11 @@ function CheckpointsContent() {
                         schema v{String(latestCpState.schema_version)}
                       </span>
                     )}
+                    {Boolean(latestCpState.graph_version) && (
+                      <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 font-mono-tech text-xs text-[#94a3b8]">
+                        {String(latestCpState.graph_version)}
+                      </span>
+                    )}
                     <span className="nowrap-control rounded border border-[#334155] bg-[#0b1120] px-2 py-0.5 text-xs text-[#cbd5e1]">
                       {checkpoints.length} checkpoints
                     </span>
@@ -372,6 +377,21 @@ function CheckpointsContent() {
                     {Boolean(latestCpState.hitl_auth_method) && (
                       <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 font-mono-tech text-[#cbd5e1]">
                         {humanizeLabel(String(latestCpState.hitl_auth_method))}
+                      </span>
+                    )}
+                    {typeof latestCpState.hitl_role_cap_cents === "number" && (
+                      <span className="nowrap-control rounded border border-[#10b981]/35 bg-[#0b1120] px-2 py-0.5 font-mono-tech text-[#a7f3d0]">
+                        {formatCents(latestCpState.hitl_role_cap_cents)} cap
+                      </span>
+                    )}
+                    {Boolean(latestCpState.authority_policy_version) && (
+                      <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 font-mono-tech text-[#94a3b8]">
+                        {String(latestCpState.authority_policy_version)}
+                      </span>
+                    )}
+                    {Boolean(latestCpState.hitl_delegated_by) && (
+                      <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 text-[#cbd5e1]">
+                        Delegated by: {String(latestCpState.hitl_delegated_by)}
                       </span>
                     )}
                   </div>

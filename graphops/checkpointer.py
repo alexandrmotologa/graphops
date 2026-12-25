@@ -217,6 +217,8 @@ class GraphOpsCheckpointSaver(BaseCheckpointSaver):
 
         stamped_metadata = dict(metadata) if isinstance(metadata, dict) else {}
         stamped_metadata.setdefault("schema_version", CURRENT_SCHEMA_VERSION)
+        if state_json.get("graph_version"):
+            stamped_metadata.setdefault("graph_version", state_json["graph_version"])
         cp_type, cp_b64 = _encode_typed(self.serde, checkpoint)
         meta_type, meta_b64 = _encode_typed(self.serde, stamped_metadata)
 

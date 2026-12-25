@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 import uuid
@@ -15,7 +16,10 @@ from langgraph.types import Command, interrupt
 
 from graphops.ai_client import synthesize_final_response
 from graphops.authority import (
+    AUTHORITY_POLICY_VERSION,
     CURRENT_SCHEMA_VERSION,
+    ROLE_MAX_PAYOUT_CENTS,
+    build_authority_eval_snapshot,
     compute_order_state_hash,
     compute_sla_status,
     evaluate_resume_authority,
@@ -88,6 +92,23 @@ GRAPH_EDGES: list[dict[str, str]] = [
     {"from": "escalation_fallback", "to": "respond", "label": "fallback"},
     {"from": "respond", "to": "END", "label": "done"},
 ]
+
+
+def compute_graph_topology_version(
+    nodes: list[dict[str, str]],
+    edges: list[dict[str, str]],
+) -> str:
+    """Compute a deterministic topology version hash over graph nodes and edges."""
+    canonical = json.dumps(
+        {"nodes": nodes, "edges": edges},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()[:12]
+    return f"graph-v1-{digest}"
+
+
+GRAPH_TOPOLOGY_VERSION = compute_graph_topology_version(GRAPH_NODES, GRAPH_EDGES)
 
 
 def _append_node(state: AgentState, node_name: str) -> tuple[list[str], int]:
@@ -349,6 +370,7 @@ class GraphOpsEngine:
                 ],
                 "order_snapshot": state.get("order_snapshot"),
                 "order_state_hash": state.get("order_state_hash"),
+                "graph_version": state.get("graph_version"),
                 "assigned_team": state.get("assigned_team"),
                 "required_authority_role": state.get("required_authority_role"),
                 "sla_due_at": state.get("sla_due_at"),
@@ -371,6 +393,9 @@ class GraphOpsEngine:
             auth_method = decision_data.get("auth_method") or "legacy_unverified"
             delegated_by = decision_data.get("delegated_by")
             resumed_at = str(decision_data.get("resumed_at") or datetime.now(UTC).isoformat())
+            authority_policy_version = decision_data.get("authority_policy_version")
+            role_cap_cents = decision_data.get("role_cap_cents")
+            policy_eval_snapshot = decision_data.get("policy_eval_snapshot")
             requested = int(state.get("requested_amount_cents") or 0)
             approved = requested
             if decision == "modified":
@@ -393,6 +418,13 @@ class GraphOpsEngine:
                 "hitl_auth_method": auth_method,
                 "hitl_delegated_by": str(delegated_by)[:80] if delegated_by else None,
                 "hitl_resumed_at": resumed_at,
+                "authority_policy_version": str(authority_policy_version)
+                if authority_policy_version
+                else None,
+                "hitl_role_cap_cents": int(role_cap_cents) if role_cap_cents is not None else None,
+                "hitl_policy_eval_snapshot": dict(policy_eval_snapshot)
+                if isinstance(policy_eval_snapshot, dict)
+                else None,
                 "approved_amount_cents": approved,
                 "next_node": "reject_case" if decision == "rejected" else "execute",
                 "outcome": decision,
@@ -744,6 +776,7 @@ class GraphOpsEngine:
         resolved_title = (title or message[:64]).strip()
         initial_state: AgentState = {
             "schema_version": CURRENT_SCHEMA_VERSION,
+            "graph_version": GRAPH_TOPOLOGY_VERSION,
             "thread_id": thread_id,
             "workspace_id": workspace_id,
             "user_message": message,
@@ -818,6 +851,13 @@ class GraphOpsEngine:
             raise RuntimeError("Checkpoint mismatch: thread head has already advanced.")
 
         state_json = upcast_checkpoint_state(head_cp.get("state_json") or {})
+        paused_graph_version = state_json.get("graph_version")
+        if paused_graph_version and paused_graph_version != GRAPH_TOPOLOGY_VERSION:
+            raise RuntimeError(
+                f"Workflow topology changed ({paused_graph_version} -> {GRAPH_TOPOLOGY_VERSION}) "
+                "while thread was paused. Fork from an upstream checkpoint to replay on the active graph."
+            )
+
         requested = int(state_json.get("requested_amount_cents") or 0)
         order_snap = state_json.get("order_snapshot") or {}
         order_total = int(order_snap.get("total_cents") or 0)
@@ -844,6 +884,7 @@ class GraphOpsEngine:
                 )
 
         # Pre-check authority before transitioning status or resuming the checkpoint
+        effective_tier = state_json.get("customer_tier_override") or order_snap.get("customer_tier")
         if authority_role is None:
             if self.settings.require_resume_auth:
                 raise PermissionError("Verified authority_role is required when resume auth is enforced.")
@@ -852,7 +893,6 @@ class GraphOpsEngine:
         else:
             effective_role = authority_role
             effective_auth_method = auth_method or "studio_role_selector"
-            effective_tier = state_json.get("customer_tier_override") or order_snap.get("customer_tier")
             allowed, denial_reason = evaluate_resume_authority(
                 decision=decision,
                 actor_type=actor_type,
@@ -869,6 +909,18 @@ class GraphOpsEngine:
             if not allowed:
                 raise PermissionError(denial_reason or "Authority denied for this resume request.")
 
+        eval_snapshot = build_authority_eval_snapshot(
+            decision=decision,
+            authority_role=effective_role,
+            requested_amount_cents=requested,
+            modified_amount_cents=modified_amount_cents,
+            effective_tier=effective_tier,
+            order_status=order_snap.get("status"),
+            prior_refunds_90d=int(order_snap.get("prior_refunds_90d") or 0),
+            required_authority_role=state_json.get("required_authority_role"),
+            assigned_team=state_json.get("assigned_team"),
+        )
+
         # Mark thread running before invoking Command(resume=...) to reduce double-resume race window
         running_thread = thread.model_copy(update={"status": "running"})
         self.store.upsert_thread(workspace_id, running_thread)
@@ -880,6 +932,8 @@ class GraphOpsEngine:
                 "decision": decision,
                 "reviewer_name": reviewer_name,
                 "authority_role": effective_role,
+                "authority_policy_version": AUTHORITY_POLICY_VERSION,
+                "role_cap_cents": ROLE_MAX_PAYOUT_CENTS[effective_role],
                 "actor_type": actor_type,
                 "source_system": source_system,
                 "auth_method": effective_auth_method,
@@ -897,6 +951,9 @@ class GraphOpsEngine:
             "auth_method": effective_auth_method,
             "delegated_by": delegated_by,
             "resumed_at": datetime.now(UTC).isoformat(),
+            "authority_policy_version": AUTHORITY_POLICY_VERSION,
+            "role_cap_cents": ROLE_MAX_PAYOUT_CENTS[effective_role],
+            "policy_eval_snapshot": eval_snapshot,
         }
         try:
             yield from self._stream_graph_execution(
@@ -1007,6 +1064,7 @@ class GraphOpsEngine:
         # Pick the safe upstream node so downstream policy/lookup/guard nodes re-evaluate patched fields
         update_values: dict[str, Any] = {
             "schema_version": CURRENT_SCHEMA_VERSION,
+            "graph_version": GRAPH_TOPOLOGY_VERSION,
             "thread_id": new_thread_id,
             "workspace_id": workspace_id,
             "hitl_decision": None,
@@ -1019,6 +1077,9 @@ class GraphOpsEngine:
             "hitl_auth_method": None,
             "hitl_delegated_by": None,
             "hitl_resumed_at": None,
+            "authority_policy_version": None,
+            "hitl_role_cap_cents": None,
+            "hitl_policy_eval_snapshot": None,
             "assigned_team": None,
             "required_authority_role": None,
             "sla_due_at": None,

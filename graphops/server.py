@@ -13,7 +13,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
-from graphops.authority import CURRENT_SCHEMA_VERSION, verify_inbound_hmac
+from graphops.authority import (
+    AUTHORITY_POLICY_VERSION,
+    CURRENT_SCHEMA_VERSION,
+    verify_inbound_hmac,
+)
 from graphops.config import (
     AUTO_APPROVAL_LIMIT_CENTS,
     EMBEDDING_MODEL_ID,
@@ -24,7 +28,13 @@ from graphops.config import (
     load_settings,
     validate_workspace_id,
 )
-from graphops.graph import GRAPH_EDGES, GRAPH_NODES, GraphOpsEngine, format_sse_event
+from graphops.graph import (
+    GRAPH_EDGES,
+    GRAPH_NODES,
+    GRAPH_TOPOLOGY_VERSION,
+    GraphOpsEngine,
+    format_sse_event,
+)
 from graphops.rag import retrieve_policy_clauses
 from graphops.seed import SCENARIO_PRESETS
 from graphops.state import (
@@ -109,6 +119,8 @@ def health() -> dict[str, Any]:
         "max_graph_steps": MAX_GRAPH_STEPS,
         "rrf_k": RRF_K,
         "schema_version": CURRENT_SCHEMA_VERSION,
+        "graph_topology_version": GRAPH_TOPOLOGY_VERSION,
+        "authority_policy_version": AUTHORITY_POLICY_VERSION,
         "require_resume_auth": settings.require_resume_auth,
         "resume_callback_configured": bool(settings.resume_hmac_secret),
     }
@@ -123,6 +135,8 @@ def get_topology() -> dict[str, Any]:
         "max_graph_steps": MAX_GRAPH_STEPS,
         "rrf_k": RRF_K,
         "schema_version": CURRENT_SCHEMA_VERSION,
+        "graph_topology_version": GRAPH_TOPOLOGY_VERSION,
+        "authority_policy_version": AUTHORITY_POLICY_VERSION,
         "require_resume_auth": settings.require_resume_auth,
         "resume_callback_configured": bool(settings.resume_hmac_secret),
     }
@@ -260,7 +274,7 @@ def resume_thread(
             authority_role=body.authority_role,
             source_system=(body.source_system or "studio_ui").strip()[:40],
             auth_method="studio_role_selector" if body.authority_role else "legacy_unverified",
-            delegated_by=body.delegated_by,
+            delegated_by=body.delegated_by or body.on_behalf_of,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -308,7 +322,7 @@ def resume_thread_stream(
                 authority_role=body.authority_role,
                 source_system=(body.source_system or "studio_ui").strip()[:40],
                 auth_method="studio_role_selector" if body.authority_role else "legacy_unverified",
-                delegated_by=body.delegated_by,
+                delegated_by=body.delegated_by or body.on_behalf_of,
             ):
                 yield format_sse_event(item["event"], item["data"])
         except LookupError as exc:
@@ -382,7 +396,7 @@ async def resume_thread_callback(
             authority_role=body.authority_role,
             source_system=body.source_system,
             auth_method="hmac_sha256",
-            delegated_by=body.delegated_by,
+            delegated_by=body.delegated_by or body.on_behalf_of,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -465,6 +479,9 @@ def export_thread(
             "hitl_auth_method",
             "hitl_delegated_by",
             "sla_due_at",
+            "graph_version",
+            "authority_policy_version",
+            "hitl_role_cap_cents",
         ]
     )
     for cp in detail["checkpoints"]:
@@ -493,6 +510,9 @@ def export_thread(
                 _csv_safe(s.get("hitl_auth_method") or ""),
                 _csv_safe(s.get("hitl_delegated_by") or ""),
                 _csv_safe(s.get("sla_due_at") or ""),
+                _csv_safe(s.get("graph_version") or ""),
+                _csv_safe(s.get("authority_policy_version") or ""),
+                _csv_safe("" if s.get("hitl_role_cap_cents") is None else s.get("hitl_role_cap_cents")),
             ]
         )
     return Response(

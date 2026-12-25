@@ -777,6 +777,21 @@ export default function StudioPage() {
                       {humanizeLabel(String(latestState.hitl_auth_method))}
                     </span>
                   )}
+                  {typeof latestState.hitl_role_cap_cents === "number" && (
+                    <span className="nowrap-control rounded border border-[#10b981]/35 bg-[#0b1120] px-2 py-0.5 font-mono-tech text-[#a7f3d0]">
+                      {formatCents(latestState.hitl_role_cap_cents)} cap
+                    </span>
+                  )}
+                  {Boolean(latestState.authority_policy_version) && (
+                    <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 font-mono-tech text-[#94a3b8]">
+                      {String(latestState.authority_policy_version)}
+                    </span>
+                  )}
+                  {Boolean(latestState.hitl_delegated_by) && (
+                    <span className="nowrap-control rounded border border-[#273549] bg-[#0b1120] px-2 py-0.5 text-[#cbd5e1]">
+                      Delegated by: {String(latestState.hitl_delegated_by)}
+                    </span>
+                  )}
                 </div>
               )}
             </section>

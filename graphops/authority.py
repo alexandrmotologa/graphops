@@ -19,7 +19,8 @@ from graphops.state import (
     TeamQueueType,
 )
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
+AUTHORITY_POLICY_VERSION = "auth-policy-2026-12-v1"
 
 AUTHORITY_RANK: dict[AuthorityRoleType, int] = {
     "external_agent": 1,
@@ -37,7 +38,8 @@ ROLE_MAX_PAYOUT_CENTS: dict[AuthorityRoleType, int] = {
 
 SLA_AT_RISK_THRESHOLD_SECONDS = 3_600
 
-_V2_OPTIONAL_DEFAULTS: dict[str, Any] = {
+_LATEST_OPTIONAL_DEFAULTS: dict[str, Any] = {
+    "graph_version": None,
     "order_state_hash": None,
     "assigned_team": None,
     "required_authority_role": None,
@@ -50,6 +52,9 @@ _V2_OPTIONAL_DEFAULTS: dict[str, Any] = {
     "hitl_auth_method": None,
     "hitl_delegated_by": None,
     "hitl_resumed_at": None,
+    "authority_policy_version": None,
+    "hitl_role_cap_cents": None,
+    "hitl_policy_eval_snapshot": None,
 }
 
 
@@ -287,14 +292,53 @@ def compute_order_state_hash(order: OrderRecord | dict[str, Any] | None) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
 
 
+def build_authority_eval_snapshot(
+    *,
+    decision: HitlDecisionType | str,
+    authority_role: AuthorityRoleType,
+    requested_amount_cents: int,
+    modified_amount_cents: int | None,
+    effective_tier: str | None,
+    order_status: str | None,
+    prior_refunds_90d: int,
+    required_authority_role: AuthorityRoleType | str | None,
+    assigned_team: TeamQueueType | str | None = None,
+) -> dict[str, Any]:
+    """Build an immutable decision-time snapshot of the authority rules evaluated."""
+    req_role: AuthorityRoleType = (
+        required_authority_role  # type: ignore[assignment]
+        if required_authority_role in AUTHORITY_RANK
+        else "support_l2"
+    )
+    target_amount = (
+        int(modified_amount_cents)
+        if decision == "modified" and modified_amount_cents is not None
+        else int(requested_amount_cents or 0)
+    )
+    return {
+        "authority_policy_version": AUTHORITY_POLICY_VERSION,
+        "caller_role": authority_role,
+        "caller_role_rank": AUTHORITY_RANK[authority_role],
+        "caller_role_cap_cents": ROLE_MAX_PAYOUT_CENTS[authority_role],
+        "required_role": req_role,
+        "required_role_rank": AUTHORITY_RANK[req_role],
+        "assigned_team": assigned_team or "hitl_pause",
+        "evaluated_amount_cents": target_amount,
+        "decision": decision,
+        "effective_tier": (effective_tier or "standard").lower(),
+        "order_status": (order_status or "").lower(),
+        "prior_refunds_90d": int(prior_refunds_90d or 0),
+    }
+
+
 def upcast_checkpoint_state(state: dict[str, Any] | None) -> dict[str, Any]:
-    """Pure, idempotent read-time upcaster normalizing legacy v1 checkpoints to v2 shape."""
+    """Pure, idempotent read-time upcaster normalizing legacy v1/v2 checkpoints to v3 shape."""
     if not isinstance(state, dict):
-        return {"schema_version": 1, **_V2_OPTIONAL_DEFAULTS}
+        return {"schema_version": 1, **_LATEST_OPTIONAL_DEFAULTS}
     normalized = dict(state)
     if normalized.get("schema_version") is None:
         normalized["schema_version"] = 1
-    for key, default_val in _V2_OPTIONAL_DEFAULTS.items():
+    for key, default_val in _LATEST_OPTIONAL_DEFAULTS.items():
         if key not in normalized:
             normalized[key] = default_val
     return normalized

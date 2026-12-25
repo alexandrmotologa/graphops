@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 IntentType = Literal[
     "refund",
@@ -92,6 +92,7 @@ class ScenarioPreset(BaseModel):
 
 class AgentState(TypedDict, total=False):
     schema_version: int
+    graph_version: str | None
     thread_id: str
     workspace_id: str
     user_message: str
@@ -123,6 +124,9 @@ class AgentState(TypedDict, total=False):
     hitl_auth_method: AuthMethodType | None
     hitl_delegated_by: str | None
     hitl_resumed_at: str | None
+    authority_policy_version: str | None
+    hitl_role_cap_cents: int | None
+    hitl_policy_eval_snapshot: dict[str, Any] | None
     execution_mode: str
     rate_limited: bool
     next_node: str
@@ -198,6 +202,7 @@ class ResumeThreadRequest(BaseModel):
     authority_role: AuthorityRoleType | None = None
     source_system: str | None = Field(default="studio_ui", max_length=40)
     delegated_by: str | None = Field(default=None, max_length=80)
+    on_behalf_of: str | None = Field(default=None, max_length=80)
 
     @field_validator("reviewer_name")
     @classmethod
@@ -206,6 +211,13 @@ class ResumeThreadRequest(BaseModel):
         if len(s) < 2:
             raise ValueError("Reviewer name must contain at least 2 characters.")
         return s
+
+    @model_validator(mode="after")
+    def normalize_delegation_alias(self) -> ResumeThreadRequest:
+        if not self.delegated_by and self.on_behalf_of:
+            cleaned = self.on_behalf_of.strip()
+            self.delegated_by = cleaned or None
+        return self
 
 
 class SignedResumeCallbackRequest(BaseModel):
@@ -219,6 +231,7 @@ class SignedResumeCallbackRequest(BaseModel):
     authority_role: AuthorityRoleType
     source_system: str = Field(min_length=2, max_length=40)
     delegated_by: str | None = Field(default=None, max_length=80)
+    on_behalf_of: str | None = Field(default=None, max_length=80)
 
     @field_validator("reviewer_name", "actor_id", "source_system")
     @classmethod
@@ -227,6 +240,13 @@ class SignedResumeCallbackRequest(BaseModel):
         if len(s) < 2:
             raise ValueError("Field must contain at least 2 characters.")
         return s
+
+    @model_validator(mode="after")
+    def normalize_delegation_alias(self) -> SignedResumeCallbackRequest:
+        if not self.delegated_by and self.on_behalf_of:
+            cleaned = self.on_behalf_of.strip()
+            self.delegated_by = cleaned or None
+        return self
 
 
 class ForkThreadRequest(BaseModel):

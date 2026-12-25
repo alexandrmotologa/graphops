@@ -178,6 +178,8 @@ export interface HealthResponse {
   max_graph_steps: number;
   rrf_k: number;
   schema_version?: number;
+  graph_topology_version?: string;
+  authority_policy_version?: string;
   require_resume_auth?: boolean;
   resume_callback_configured?: boolean;
 }
