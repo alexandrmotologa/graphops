@@ -20,6 +20,8 @@ import {
   fetchScenarios,
   fetchThreadDetail,
   fetchThreads,
+  fetchThreadWebhooks,
+  retryWebhookDelivery,
   streamResumeThread,
   streamStartThread,
   sweepSlaEscalations,
@@ -35,6 +37,7 @@ import type {
   ScenarioPreset,
   ThreadSummary,
   ToolCallRecord,
+  WebhookDelivery,
 } from "@/lib/types";
 
 interface TimelineEntry {
@@ -63,13 +66,33 @@ const NODE_SPECS: Record<string, { role: string; rule: string }> = {
     role: "Reads the deterministic order ledger snapshot for the extracted order ID.",
     rule: "Fetches tier, total cents, delivery age, dispute status, and 90-day refund history.",
   },
+  fraud_velocity_check: {
+    role: "Parallel Send() worker inspecting prior 90-day refund counts and amount-to-total ratio.",
+    rule: "Writes branch findings through the custom _merge_parallel_findings reducer.",
+  },
+  carrier_claim_check: {
+    role: "Parallel Send() worker checking carrier delivery status, age, and region risk.",
+    rule: "Flags disputed, refunded, delayed, or in-transit orders concurrently.",
+  },
+  customer_tenure_check: {
+    role: "Parallel Send() worker verifying customer tier alignment and policy window fit.",
+    rule: "Evaluates standard, plus, VIP, and enterprise SLA expectations in parallel.",
+  },
+  risk_aggregator: {
+    role: "Fan-in barrier merging all 3 parallel verification branches into unified telemetry.",
+    rule: "Deterministically advances step_count and records parallel_risk_check observations.",
+  },
   action_guard: {
-    role: "Evaluates financial ceilings, policy windows, velocity flags, and grounding score.",
-    rule: "Applies the strictest auto_limit_cents and window_days across matching policy clauses.",
+    role: "Evaluates financial ceilings, dual-control thresholds, policy windows, and velocity flags.",
+    rule: "Triggers 2-stage 4-Eyes quorum at >= $1,000 or Enterprise disputed claims.",
   },
   hitl_pause: {
-    role: "Suspends LangGraph execution using interrupt() until an operator signs off.",
-    rule: "Resumes via Command(resume=...) with approved, modified, or rejected decision.",
+    role: "Suspends LangGraph execution at Gate 1 using interrupt() until an operator signs off.",
+    rule: "Emits a SHA-256 stage-1 approval receipt and routes to Gate 2 or execute.",
+  },
+  second_hitl_pause: {
+    role: "Second interrupt() gate enforcing 4-Eyes Quorum on high-value or Enterprise disputes.",
+    rule: "Requires a distinct Finance Controller and prohibits raising payout above stage-1 cap.",
   },
   execute: {
     role: "Records an approved or auto-approved ledger adjustment.",
@@ -96,6 +119,7 @@ function statusBadgeClass(status: string | undefined): string {
     case "approved":
       return "border-[#10b981]/40 bg-[#10b981]/10 text-[#6ee7b7]";
     case "interrupted":
+    case "awaiting_second_signoff":
       return "border-[#f59e0b]/50 bg-[#f59e0b]/15 text-[#fcd34d]";
     case "rejected":
     case "failed":
@@ -136,6 +160,8 @@ export default function StudioPage() {
   const [pendingInterrupt, setPendingInterrupt] = useState<InterruptPayload | null>(null);
   const [clauses, setClauses] = useState<PolicyCitation[]>([]);
   const [observations, setObservations] = useState<ToolCallRecord[]>([]);
+  const [webhookDeliveries, setWebhookDeliveries] = useState<WebhookDelivery[]>([]);
+  const [retryingDeliveryId, setRetryingDeliveryId] = useState<string | null>(null);
   const [timeline, setTimeline] = useState<TimelineEntry[]>([]);
   const [nodeStatuses, setNodeStatuses] = useState<Record<string, NodeRuntimeStatus>>({});
   const [nodeDurations, setNodeDurations] = useState<Record<string, number>>({});
@@ -209,7 +235,11 @@ export default function StudioPage() {
         tone: cp.pending_interrupt ? "amber" : isRejected ? "rose" : "emerald",
       });
     }
-    if (intr) nextStatuses["hitl_pause"] = "interrupted";
+    if (intr) {
+      const pauseNode =
+        intr.approval_stage === "awaiting_second" ? "second_hitl_pause" : "hitl_pause";
+      nextStatuses[pauseNode] = "interrupted";
+    }
     setNodeStatuses(nextStatuses);
     setNodeDurations(nextDurations);
     setTimeline(nextTimeline);
@@ -225,6 +255,9 @@ export default function StudioPage() {
         ? (latestState.tool_observations as ToolCallRecord[])
         : []
     );
+    fetchThreadWebhooks(thread.thread_id)
+      .then((list) => setWebhookDeliveries(list))
+      .catch(() => setWebhookDeliveries([]));
   }
 
   function applyScenario(preset: ScenarioPreset) {
@@ -245,6 +278,7 @@ export default function StudioPage() {
     setPendingInterrupt(null);
     setClauses([]);
     setObservations([]);
+    setWebhookDeliveries([]);
     setTimeline([]);
     setNodeStatuses({});
     setNodeDurations({});
@@ -320,13 +354,23 @@ export default function StudioPage() {
             setObservations(d.observations as ToolCallRecord[]);
           } else if (evt.event === "interrupt") {
             const intr = (d.interrupt as InterruptPayload) ?? {};
+            const intrNode =
+              typeof d.node === "string"
+                ? d.node
+                : intr.approval_stage === "awaiting_second"
+                  ? "second_hitl_pause"
+                  : "hitl_pause";
             setPendingInterrupt(intr);
-            setNodeStatuses((prev) => ({ ...prev, hitl_pause: "interrupted" }));
+            setNodeStatuses((prev) => ({
+              ...prev,
+              ...(intrNode === "second_hitl_pause" ? { hitl_pause: "completed" } : {}),
+              [intrNode]: "interrupted",
+            }));
             setTimeline((prev) => [
               ...prev,
               {
                 id: `interrupt-${prev.length}`,
-                node: "hitl_pause",
+                node: intrNode,
                 event: "interrupt",
                 summary: intr.summary ?? "Paused for human approval",
                 durationMs: typeof d.duration_ms === "number" ? d.duration_ms : undefined,
@@ -418,18 +462,51 @@ export default function StudioPage() {
                 tone: node === "reject_case" ? "rose" : "emerald",
               },
             ]);
+          } else if (evt.event === "interrupt") {
+            const intr = (d.interrupt as InterruptPayload) ?? {};
+            const intrNode =
+              typeof d.node === "string"
+                ? d.node
+                : intr.approval_stage === "awaiting_second"
+                  ? "second_hitl_pause"
+                  : "hitl_pause";
+            setPendingInterrupt(intr);
+            setNodeStatuses((prev) => ({
+              ...prev,
+              hitl_pause: "completed",
+              [intrNode]: "interrupted",
+            }));
+            setTimeline((prev) => [
+              ...prev,
+              {
+                id: `resume-interrupt-${prev.length}`,
+                node: intrNode,
+                event: "interrupt",
+                summary: intr.summary ?? "Paused awaiting second 4-Eyes sign-off",
+                durationMs: typeof d.duration_ms === "number" ? d.duration_ms : undefined,
+                tone: "amber",
+              },
+            ]);
           } else if (evt.event === "tool_result" && Array.isArray(d.observations)) {
             setObservations(d.observations as ToolCallRecord[]);
           } else if (evt.event === "final") {
             const thread = d.thread as ThreadSummary;
             const cps = (d.checkpoints as CheckpointView[]) ?? [];
+            const nextIntr = (d.pending_interrupt as InterruptPayload | null) ?? null;
             setActiveThread(thread);
             setCheckpoints(cps);
-            setPendingInterrupt(null);
-            setNotice({
-              kind: "ok",
-              text: `Resumed thread completed (${humanizeLabel(thread.outcome)}).`,
-            });
+            setPendingInterrupt(nextIntr);
+            if (thread.status === "interrupted" && nextIntr) {
+              setNotice({
+                kind: "ok",
+                text: "Stage 1 approved. Thread paused at Gate 2 awaiting a distinct Finance Controller.",
+              });
+            } else {
+              setNotice({
+                kind: "ok",
+                text: `Resumed thread completed (${humanizeLabel(thread.outcome)}).`,
+              });
+            }
           } else if (evt.event === "error") {
             const statusCode = typeof d.status === "number" ? `HTTP ${d.status}: ` : "";
             streamError = `${statusCode}${String(d.detail ?? "Resume failed.")}`;
@@ -443,8 +520,34 @@ export default function StudioPage() {
       fetchThreads()
         .then((list) => setRecentThreads(list.slice(0, 25)))
         .catch(() => {});
+      fetchThreadWebhooks(activeThread.thread_id)
+        .then((list) => setWebhookDeliveries(list))
+        .catch(() => {});
     } finally {
       setResuming(false);
+    }
+  }
+
+  async function handleRetryWebhook(deliveryId: string) {
+    if (!activeThread) return;
+    setRetryingDeliveryId(deliveryId);
+    setNotice(null);
+    try {
+      const updated = await retryWebhookDelivery(deliveryId);
+      setWebhookDeliveries((prev) =>
+        prev.map((d) => (d.delivery_id === deliveryId ? updated : d))
+      );
+      setNotice({
+        kind: updated.status === "delivered" ? "ok" : "error",
+        text: `Webhook retry ${updated.status} (attempt ${updated.attempts}${updated.http_status ? `, HTTP ${updated.http_status}` : ""}).`,
+      });
+    } catch (err) {
+      setNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Webhook retry failed.",
+      });
+    } finally {
+      setRetryingDeliveryId(null);
     }
   }
 
@@ -1137,6 +1240,54 @@ export default function StudioPage() {
                         Recorded amount: {formatCents(obs.data.amount_cents)}
                       </p>
                     )}
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {webhookDeliveries.length > 0 && (
+            <section className="surface-panel min-w-0 rounded-lg p-4">
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-display text-base font-semibold text-[#f8fafc]">
+                  Webhook Deliveries ({webhookDeliveries.length})
+                </h2>
+              </div>
+              <div className="space-y-2">
+                {webhookDeliveries.map((wh) => (
+                  <div
+                    key={wh.delivery_id}
+                    className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-[#1e293b] bg-[#0b1120] p-2.5 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="font-mono-tech font-semibold text-[#f8fafc]">
+                        {wh.event_type}
+                      </p>
+                      <p className="truncate font-mono-tech text-[11px] text-[#94a3b8]">
+                        {wh.target_url_redacted} | attempt {wh.attempts}
+                        {wh.http_status ? ` | HTTP ${wh.http_status}` : ""}
+                        {wh.last_error ? ` | ${wh.last_error}` : ""}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span
+                        className={`nowrap-control rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                          wh.status === "delivered"
+                            ? "border-[#10b981]/40 bg-[#10b981]/10 text-[#6ee7b7]"
+                            : "border-[#f43f5e]/45 bg-[#f43f5e]/15 text-[#fda4af]"
+                        }`}
+                      >
+                        {humanizeLabel(wh.status)}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={retryingDeliveryId === wh.delivery_id}
+                        onClick={() => void handleRetryWebhook(wh.delivery_id)}
+                        className="nowrap-control rounded border border-[#334155] bg-[#111827] px-2 py-0.5 text-[11px] font-medium text-[#cbd5e1] hover:border-[#06b6d4] hover:text-[#f8fafc] disabled:opacity-60"
+                      >
+                        {retryingDeliveryId === wh.delivery_id ? "Retrying" : "Retry"}
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>

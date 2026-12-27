@@ -881,3 +881,426 @@ GRANT EXECUTE ON FUNCTION public.graphops_list_checkpoints(text, text, text, int
 GRANT EXECUTE ON FUNCTION public.graphops_put_write(text, text, text, text, text, integer, text, text, text, text) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.graphops_list_writes(text, text, text, text) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.graphops_consume_rate_limit(text, integer, integer) TO anon, authenticated;
+
+-- ============================================================================
+-- v2.0 Additive Schema Extensions (CAS locking, idempotency, webhooks, blobs)
+-- ============================================================================
+
+-- Track head checkpoint ID on threads for atomic compare-and-swap resume locking
+ALTER TABLE public.graphops_threads
+  ADD COLUMN IF NOT EXISTS current_checkpoint_id text;
+
+-- Keep current_checkpoint_id synchronized whenever a checkpoint is written
+CREATE OR REPLACE FUNCTION public.graphops_put_checkpoint(
+  p_workspace_id text,
+  p_thread_id text,
+  p_checkpoint_ns text,
+  p_checkpoint_id text,
+  p_parent_checkpoint_id text,
+  p_node_name text,
+  p_step_index integer,
+  p_checkpoint_type text,
+  p_checkpoint_b64 text,
+  p_metadata_type text,
+  p_metadata_b64 text,
+  p_state_json jsonb,
+  p_pending_interrupt jsonb DEFAULT NULL,
+  p_duration_ms integer DEFAULT 0
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, extensions
+AS $$
+BEGIN
+  PERFORM set_config('app.workspace_id', p_workspace_id, true);
+  INSERT INTO public.graphops_checkpoints (
+    workspace_id, thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
+    node_name, step_index, checkpoint_type, checkpoint_b64, metadata_type, metadata_b64,
+    state_json, pending_interrupt, duration_ms, created_at
+  )
+  VALUES (
+    p_workspace_id, p_thread_id, coalesce(p_checkpoint_ns, ''), p_checkpoint_id,
+    p_parent_checkpoint_id, p_node_name, p_step_index, p_checkpoint_type, p_checkpoint_b64,
+    p_metadata_type, p_metadata_b64, coalesce(p_state_json, '{}'::jsonb),
+    p_pending_interrupt, coalesce(p_duration_ms, 0), now()
+  )
+  ON CONFLICT (workspace_id, thread_id, checkpoint_ns, checkpoint_id) DO UPDATE SET
+    node_name = EXCLUDED.node_name,
+    step_index = EXCLUDED.step_index,
+    checkpoint_type = EXCLUDED.checkpoint_type,
+    checkpoint_b64 = EXCLUDED.checkpoint_b64,
+    metadata_type = EXCLUDED.metadata_type,
+    metadata_b64 = EXCLUDED.metadata_b64,
+    state_json = EXCLUDED.state_json,
+    pending_interrupt = EXCLUDED.pending_interrupt,
+    duration_ms = EXCLUDED.duration_ms;
+
+  IF coalesce(p_checkpoint_ns, '') = '' THEN
+    UPDATE public.graphops_threads
+    SET current_checkpoint_id = p_checkpoint_id,
+        updated_at = now()
+    WHERE workspace_id = p_workspace_id AND thread_id = p_thread_id;
+  END IF;
+END;
+$$;
+
+-- 8. Idempotency key registry for mutating resume/compensate endpoints
+CREATE TABLE IF NOT EXISTS public.graphops_idempotency (
+  workspace_id text NOT NULL,
+  scope text NOT NULL,
+  idempotency_key text NOT NULL,
+  request_hash text NOT NULL,
+  status_code integer NOT NULL DEFAULT 200,
+  response_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (workspace_id, scope, idempotency_key)
+);
+
+-- 9. Outbound webhook delivery log with redacted target URLs
+CREATE TABLE IF NOT EXISTS public.graphops_webhook_deliveries (
+  delivery_id text PRIMARY KEY,
+  workspace_id text NOT NULL,
+  thread_id text NOT NULL,
+  event_type text NOT NULL,
+  target_url_redacted text NOT NULL,
+  payload_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+  status text NOT NULL CHECK (status IN ('pending', 'delivered', 'failed')),
+  attempts integer NOT NULL DEFAULT 1 CHECK (attempts >= 0),
+  http_status integer,
+  last_error text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_graphops_webhook_deliv_thread
+  ON public.graphops_webhook_deliveries (workspace_id, thread_id, created_at DESC);
+
+-- 10. Immutable deduplicated state blobs for checkpoint compaction
+CREATE TABLE IF NOT EXISTS public.graphops_state_blobs (
+  workspace_id text NOT NULL,
+  blob_hash text NOT NULL,
+  payload_json jsonb NOT NULL,
+  byte_size integer NOT NULL DEFAULT 0 CHECK (byte_size >= 0),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (workspace_id, blob_hash)
+);
+
+ALTER TABLE public.graphops_idempotency ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.graphops_webhook_deliveries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.graphops_state_blobs ENABLE ROW LEVEL SECURITY;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.graphops_idempotency TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.graphops_webhook_deliveries TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.graphops_state_blobs TO anon, authenticated;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'graphops_idempotency' AND policyname = 'graphops_idempotency_all'
+  ) THEN
+    CREATE POLICY graphops_idempotency_all ON public.graphops_idempotency
+      FOR ALL TO anon, authenticated
+      USING (workspace_id = (SELECT NULLIF(current_setting('app.workspace_id', true), '')))
+      WITH CHECK (workspace_id = (SELECT NULLIF(current_setting('app.workspace_id', true), '')));
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'graphops_webhook_deliveries' AND policyname = 'graphops_webhook_deliveries_all'
+  ) THEN
+    CREATE POLICY graphops_webhook_deliveries_all ON public.graphops_webhook_deliveries
+      FOR ALL TO anon, authenticated
+      USING (workspace_id = (SELECT NULLIF(current_setting('app.workspace_id', true), '')))
+      WITH CHECK (workspace_id = (SELECT NULLIF(current_setting('app.workspace_id', true), '')));
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'graphops_state_blobs' AND policyname = 'graphops_state_blobs_all'
+  ) THEN
+    CREATE POLICY graphops_state_blobs_all ON public.graphops_state_blobs
+      FOR ALL TO anon, authenticated
+      USING (workspace_id = (SELECT NULLIF(current_setting('app.workspace_id', true), '')))
+      WITH CHECK (workspace_id = (SELECT NULLIF(current_setting('app.workspace_id', true), '')));
+  END IF;
+END $$;
+
+-- RPC 10: Atomic compare-and-swap claim before invoking Command(resume=...)
+CREATE OR REPLACE FUNCTION public.graphops_claim_thread_for_resume(
+  p_workspace_id text,
+  p_thread_id text,
+  p_expected_checkpoint_id text DEFAULT NULL
+)
+RETURNS TABLE (claimed boolean, conflict_reason text)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_updated integer;
+  v_status text;
+  v_head text;
+BEGIN
+  PERFORM set_config('app.workspace_id', p_workspace_id, true);
+
+  UPDATE public.graphops_threads
+  SET status = 'running',
+      updated_at = now()
+  WHERE workspace_id = p_workspace_id
+    AND thread_id = p_thread_id
+    AND status = 'interrupted'
+    AND (
+      p_expected_checkpoint_id IS NULL
+      OR current_checkpoint_id IS NULL
+      OR current_checkpoint_id = p_expected_checkpoint_id
+    );
+  GET DIAGNOSTICS v_updated = ROW_COUNT;
+  IF v_updated = 1 THEN
+    RETURN QUERY SELECT true, NULL::text;
+    RETURN;
+  END IF;
+
+  SELECT t.status, t.current_checkpoint_id INTO v_status, v_head
+  FROM public.graphops_threads t
+  WHERE t.workspace_id = p_workspace_id AND t.thread_id = p_thread_id
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT false, 'Thread not found.'::text;
+    RETURN;
+  END IF;
+  IF v_status <> 'interrupted' THEN
+    RETURN QUERY SELECT false, format('Thread is in status ''%s'' and cannot be resumed.', v_status);
+    RETURN;
+  END IF;
+  RETURN QUERY SELECT false, format('Checkpoint mismatch: head is ''%s''.', coalesce(v_head, 'unknown'));
+END;
+$$;
+
+-- RPC 11: Delete a single checkpoint row during compaction
+CREATE OR REPLACE FUNCTION public.graphops_delete_checkpoint(
+  p_workspace_id text,
+  p_thread_id text,
+  p_checkpoint_ns text,
+  p_checkpoint_id text
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_deleted integer;
+BEGIN
+  PERFORM set_config('app.workspace_id', p_workspace_id, true);
+  DELETE FROM public.graphops_checkpoints
+  WHERE workspace_id = p_workspace_id
+    AND thread_id = p_thread_id
+    AND checkpoint_ns = coalesce(p_checkpoint_ns, '')
+    AND checkpoint_id = p_checkpoint_id;
+  GET DIAGNOSTICS v_deleted = ROW_COUNT;
+  RETURN v_deleted > 0;
+END;
+$$;
+
+-- RPC 12: Idempotency record read/write
+CREATE OR REPLACE FUNCTION public.graphops_get_idempotency(
+  p_workspace_id text,
+  p_scope text,
+  p_idempotency_key text
+)
+RETURNS TABLE (request_hash text, status_code integer, response_json jsonb, created_at timestamptz)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, extensions
+AS $$
+BEGIN
+  PERFORM set_config('app.workspace_id', p_workspace_id, true);
+  RETURN QUERY
+  SELECT i.request_hash, i.status_code, i.response_json, i.created_at
+  FROM public.graphops_idempotency i
+  WHERE i.workspace_id = p_workspace_id
+    AND i.scope = p_scope
+    AND i.idempotency_key = p_idempotency_key
+  LIMIT 1;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.graphops_save_idempotency(
+  p_workspace_id text,
+  p_scope text,
+  p_idempotency_key text,
+  p_request_hash text,
+  p_status_code integer,
+  p_response_json jsonb
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, extensions
+AS $$
+BEGIN
+  PERFORM set_config('app.workspace_id', p_workspace_id, true);
+  INSERT INTO public.graphops_idempotency (
+    workspace_id, scope, idempotency_key, request_hash, status_code, response_json, created_at
+  )
+  VALUES (
+    p_workspace_id, p_scope, p_idempotency_key, p_request_hash, p_status_code,
+    coalesce(p_response_json, '{}'::jsonb), now()
+  )
+  ON CONFLICT (workspace_id, scope, idempotency_key) DO NOTHING;
+END;
+$$;
+
+-- RPC 13: Webhook delivery log CRUD
+CREATE OR REPLACE FUNCTION public.graphops_record_webhook_delivery(
+  p_delivery_id text,
+  p_workspace_id text,
+  p_thread_id text,
+  p_event_type text,
+  p_target_url_redacted text,
+  p_payload_json jsonb,
+  p_status text,
+  p_attempts integer,
+  p_http_status integer DEFAULT NULL,
+  p_last_error text DEFAULT NULL
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, extensions
+AS $$
+BEGIN
+  PERFORM set_config('app.workspace_id', p_workspace_id, true);
+  INSERT INTO public.graphops_webhook_deliveries (
+    delivery_id, workspace_id, thread_id, event_type, target_url_redacted,
+    payload_json, status, attempts, http_status, last_error, created_at, updated_at
+  )
+  VALUES (
+    p_delivery_id, p_workspace_id, p_thread_id, p_event_type, p_target_url_redacted,
+    coalesce(p_payload_json, '{}'::jsonb), p_status, greatest(p_attempts, 1),
+    p_http_status, p_last_error, now(), now()
+  )
+  ON CONFLICT (delivery_id) DO UPDATE SET
+    status = EXCLUDED.status,
+    attempts = EXCLUDED.attempts,
+    http_status = EXCLUDED.http_status,
+    last_error = EXCLUDED.last_error,
+    updated_at = now()
+  WHERE public.graphops_webhook_deliveries.workspace_id = p_workspace_id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.graphops_list_webhook_deliveries(
+  p_workspace_id text,
+  p_thread_id text
+)
+RETURNS TABLE (
+  delivery_id text,
+  thread_id text,
+  event_type text,
+  target_url_redacted text,
+  payload_json jsonb,
+  status text,
+  attempts integer,
+  http_status integer,
+  last_error text,
+  created_at timestamptz,
+  updated_at timestamptz
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, extensions
+AS $$
+BEGIN
+  PERFORM set_config('app.workspace_id', p_workspace_id, true);
+  RETURN QUERY
+  SELECT
+    d.delivery_id, d.thread_id, d.event_type, d.target_url_redacted, d.payload_json,
+    d.status, d.attempts, d.http_status, d.last_error, d.created_at, d.updated_at
+  FROM public.graphops_webhook_deliveries d
+  WHERE d.workspace_id = p_workspace_id AND d.thread_id = p_thread_id
+  ORDER BY d.created_at DESC;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.graphops_get_webhook_delivery(
+  p_workspace_id text,
+  p_delivery_id text
+)
+RETURNS TABLE (
+  delivery_id text,
+  thread_id text,
+  event_type text,
+  target_url_redacted text,
+  payload_json jsonb,
+  status text,
+  attempts integer,
+  http_status integer,
+  last_error text,
+  created_at timestamptz,
+  updated_at timestamptz
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, extensions
+AS $$
+BEGIN
+  PERFORM set_config('app.workspace_id', p_workspace_id, true);
+  RETURN QUERY
+  SELECT
+    d.delivery_id, d.thread_id, d.event_type, d.target_url_redacted, d.payload_json,
+    d.status, d.attempts, d.http_status, d.last_error, d.created_at, d.updated_at
+  FROM public.graphops_webhook_deliveries d
+  WHERE d.workspace_id = p_workspace_id AND d.delivery_id = p_delivery_id
+  LIMIT 1;
+END;
+$$;
+
+-- RPC 14: State blob deduplication storage
+CREATE OR REPLACE FUNCTION public.graphops_put_state_blob(
+  p_workspace_id text,
+  p_blob_hash text,
+  p_payload_json jsonb,
+  p_byte_size integer
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, extensions
+AS $$
+BEGIN
+  PERFORM set_config('app.workspace_id', p_workspace_id, true);
+  INSERT INTO public.graphops_state_blobs (workspace_id, blob_hash, payload_json, byte_size, created_at)
+  VALUES (p_workspace_id, p_blob_hash, p_payload_json, greatest(p_byte_size, 0), now())
+  ON CONFLICT (workspace_id, blob_hash) DO NOTHING;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.graphops_get_state_blob(
+  p_workspace_id text,
+  p_blob_hash text
+)
+RETURNS TABLE (payload_json jsonb)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, extensions
+AS $$
+BEGIN
+  PERFORM set_config('app.workspace_id', p_workspace_id, true);
+  RETURN QUERY
+  SELECT b.payload_json
+  FROM public.graphops_state_blobs b
+  WHERE b.workspace_id = p_workspace_id AND b.blob_hash = p_blob_hash
+  LIMIT 1;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.graphops_claim_thread_for_resume(text, text, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.graphops_delete_checkpoint(text, text, text, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.graphops_get_idempotency(text, text, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.graphops_save_idempotency(text, text, text, text, integer, jsonb) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.graphops_record_webhook_delivery(text, text, text, text, text, jsonb, text, integer, integer, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.graphops_list_webhook_deliveries(text, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.graphops_get_webhook_delivery(text, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.graphops_put_state_blob(text, text, jsonb, integer) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.graphops_get_state_blob(text, text) TO anon, authenticated;

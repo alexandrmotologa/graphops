@@ -8,10 +8,13 @@ import {
   GitBranch,
   GitFork,
   Loader2,
+  Minimize2,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
 } from "lucide-react";
 import {
+  compactThread,
   deleteThread,
   downloadThreadExport,
   fetchThreadDetail,
@@ -41,6 +44,7 @@ function CheckpointsContent() {
 
   const [loading, setLoading] = useState(true);
   const [forking, setForking] = useState(false);
+  const [compacting, setCompacting] = useState(false);
   const [notice, setNotice] = useState<{ kind: "error" | "ok"; text: string } | null>(null);
 
   const loadThreadList = useCallback(async (preferredId?: string | null) => {
@@ -161,6 +165,29 @@ function CheckpointsContent() {
     }
   }
 
+  async function handleCompact() {
+    if (!activeThread) return;
+    setCompacting(true);
+    setNotice(null);
+    try {
+      const res = await compactThread(activeThread.thread_id);
+      setActiveThread(res.detail.thread);
+      setCheckpoints(res.detail.checkpoints);
+      setNotice({
+        kind: "ok",
+        text: `Compacted history: kept ${res.kept_checkpoints}, pruned ${res.removed_checkpoints}, reclaimed ${res.reclaimed_bytes} bytes.`,
+      });
+      await loadThreadList(activeThread.thread_id);
+    } catch (err) {
+      setNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Compaction failed.",
+      });
+    } finally {
+      setCompacting(false);
+    }
+  }
+
   async function handleDelete(threadId: string) {
     setNotice(null);
     try {
@@ -190,6 +217,29 @@ function CheckpointsContent() {
 
         {activeThread && (
           <div className="flex flex-wrap items-center gap-2">
+            {activeThread.status === "completed" && (
+              <button
+                type="button"
+                disabled={compacting}
+                onClick={() => void handleCompact()}
+                className="nowrap-control inline-flex items-center gap-1.5 rounded-md border border-[#f59e0b]/45 bg-[#271d0b]/70 px-3 py-1.5 text-xs font-medium text-[#fde68a] hover:border-[#f59e0b] disabled:opacity-60"
+              >
+                {compacting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>Compact History</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void downloadThreadExport(activeThread.thread_id, "signed_bundle")}
+              className="nowrap-control inline-flex items-center gap-1.5 rounded-md border border-[#10b981]/45 bg-[#0d2420]/80 px-3 py-1.5 text-xs font-medium text-[#a7f3d0] hover:border-[#10b981]"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Export Signed Bundle</span>
+            </button>
             <button
               type="button"
               onClick={() => void downloadThreadExport(activeThread.thread_id, "json")}

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -22,9 +22,41 @@ AuthorityRoleType = Literal["external_agent", "support_l2", "ops_lead", "finance
 AuthMethodType = Literal[
     "hmac_sha256",
     "scoped_token",
+    "oidc_jwt",
     "studio_role_selector",
     "legacy_unverified",
 ]
+ApprovalStageType = Literal[
+    "none",
+    "awaiting_first",
+    "awaiting_second",
+    "quorum_met",
+    "rejected",
+]
+
+
+def _merge_parallel_findings(
+    left: list[dict[str, Any]] | None,
+    right: list[dict[str, Any]] | dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Reducer for concurrent Send() workers; supports explicit {'__replace__': [...]} reset on fork."""
+    if isinstance(right, dict) and "__replace__" in right:
+        raw = right.get("__replace__")
+        return list(raw) if isinstance(raw, list) else []
+    merged: dict[str, dict[str, Any]] = {}
+    for item in left or []:
+        if isinstance(item, dict):
+            key = str(item.get("branch") or len(merged))
+            merged[key] = dict(item)
+    if isinstance(right, list):
+        for item in right:
+            if isinstance(item, dict):
+                key = str(item.get("branch") or len(merged))
+                merged[key] = dict(item)
+    elif isinstance(right, dict):
+        key = str(right.get("branch") or len(merged))
+        merged[key] = dict(right)
+    return [merged[k] for k in sorted(merged.keys())]
 TeamQueueType = Literal["support_ops", "operations_leads", "finance_approvals", "risk_and_legal_ops"]
 
 
@@ -111,11 +143,22 @@ class AgentState(TypedDict, total=False):
     approved_amount_cents: int
     retrieved_clauses: list[dict[str, Any]]
     tool_observations: list[dict[str, Any]]
+    parallel_findings: Annotated[list[dict[str, Any]], _merge_parallel_findings]
     risk_score: float
     risk_reasons: list[str]
     hitl_required: bool
     hitl_reason: str | None
     effective_auto_limit_cents: int | None
+    dual_control_required: bool
+    approval_stage: ApprovalStageType | None
+    first_approver_actor_id: str | None
+    first_approver_role: AuthorityRoleType | None
+    first_approved_amount_cents: int | None
+    first_approved_at: str | None
+    first_approval_receipt_hash: str | None
+    second_approver_actor_id: str | None
+    second_approver_role: AuthorityRoleType | None
+    second_approved_at: str | None
     assigned_team: TeamQueueType | None
     required_authority_role: AuthorityRoleType | None
     sla_due_at: str | None
@@ -140,6 +183,9 @@ class AgentState(TypedDict, total=False):
     compensation_reason: str | None
     compensated_by: str | None
     compensated_at: str | None
+    compacted_at: str | None
+    compacted_removed_count: int | None
+    compacted_reclaimed_bytes: int | None
     execution_mode: str
     rate_limited: bool
     next_node: str
@@ -176,6 +222,7 @@ class ThreadSummary(BaseModel):
     status: ThreadStatusType
     outcome: str | None = None
     current_node: str
+    current_checkpoint_id: str | None = None
     step_count: int
     parent_thread_id: str | None = None
     parent_checkpoint_id: str | None = None

@@ -104,6 +104,68 @@ class GraphOpsStore(Protocol):
         window_seconds: int,
         max_requests: int,
     ) -> tuple[bool, int, int]: ...
+    def claim_thread_for_resume(
+        self,
+        workspace_id: str,
+        thread_id: str,
+        expected_checkpoint_id: str | None = None,
+    ) -> tuple[bool, str | None]: ...
+    def delete_checkpoint(
+        self,
+        workspace_id: str,
+        thread_id: str,
+        checkpoint_ns: str,
+        checkpoint_id: str,
+    ) -> bool: ...
+    def get_idempotency(
+        self,
+        workspace_id: str,
+        scope: str,
+        idempotency_key: str,
+    ) -> dict[str, Any] | None: ...
+    def save_idempotency(
+        self,
+        workspace_id: str,
+        scope: str,
+        idempotency_key: str,
+        request_hash: str,
+        status_code: int,
+        response_json: dict[str, Any],
+    ) -> None: ...
+    def record_webhook_delivery(
+        self,
+        workspace_id: str,
+        thread_id: str,
+        event_type: str,
+        target_url_redacted: str,
+        payload_json: dict[str, Any],
+        status: str,
+        attempts: int = 1,
+        http_status: int | None = None,
+        last_error: str | None = None,
+        delivery_id: str | None = None,
+    ) -> dict[str, Any]: ...
+    def list_webhook_deliveries(
+        self,
+        workspace_id: str,
+        thread_id: str,
+    ) -> list[dict[str, Any]]: ...
+    def get_webhook_delivery(
+        self,
+        workspace_id: str,
+        delivery_id: str,
+    ) -> dict[str, Any] | None: ...
+    def put_state_blob(
+        self,
+        workspace_id: str,
+        blob_hash: str,
+        payload_json: Any,
+    ) -> int: ...
+    def get_state_blob(
+        self,
+        workspace_id: str,
+        blob_hash: str,
+    ) -> Any | None: ...
 
 
 def _policy_id(workspace_id: str, policy_code: str) -> str:
@@ -254,8 +316,46 @@ class SqliteWalStore:
                   window_reset_ts REAL NOT NULL,
                   updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS idempotency_records (
+                  workspace_id TEXT NOT NULL,
+                  scope TEXT NOT NULL,
+                  idempotency_key TEXT NOT NULL,
+                  request_hash TEXT NOT NULL,
+                  status_code INTEGER NOT NULL DEFAULT 200,
+                  response_json TEXT NOT NULL,
+                  created_at TEXT NOT NULL,
+                  PRIMARY KEY (workspace_id, scope, idempotency_key)
+                );
+                CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                  delivery_id TEXT PRIMARY KEY,
+                  workspace_id TEXT NOT NULL,
+                  thread_id TEXT NOT NULL,
+                  event_type TEXT NOT NULL,
+                  target_url_redacted TEXT NOT NULL,
+                  payload_json TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  attempts INTEGER NOT NULL DEFAULT 1,
+                  http_status INTEGER,
+                  last_error TEXT,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_webhook_deliv_thread
+                  ON webhook_deliveries (workspace_id, thread_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS state_blobs (
+                  workspace_id TEXT NOT NULL,
+                  blob_hash TEXT NOT NULL,
+                  payload_json TEXT NOT NULL,
+                  byte_size INTEGER NOT NULL DEFAULT 0,
+                  created_at TEXT NOT NULL,
+                  PRIMARY KEY (workspace_id, blob_hash)
+                );
                 """
             )
+            # Additive migration for pre-v2.0 SQLite WAL databases
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(threads)").fetchall()}
+            if "current_checkpoint_id" not in cols:
+                conn.execute("ALTER TABLE threads ADD COLUMN current_checkpoint_id TEXT;")
 
     def ensure_workspace(self, workspace_id: str) -> None:
         if workspace_id in self._seeded_workspaces:
@@ -656,6 +756,9 @@ class SqliteWalStore:
             status=r["status"],
             outcome=r["outcome"],
             current_node=r["current_node"],
+            current_checkpoint_id=(
+                r["current_checkpoint_id"] if "current_checkpoint_id" in r.keys() else None
+            ),
             step_count=r["step_count"],
             parent_thread_id=r["parent_thread_id"],
             parent_checkpoint_id=r["parent_checkpoint_id"],
@@ -723,6 +826,15 @@ class SqliteWalStore:
                     now,
                 ),
             )
+            if not (checkpoint_ns or ""):
+                conn.execute(
+                    """
+                    UPDATE threads
+                    SET current_checkpoint_id = ?, updated_at = ?
+                    WHERE workspace_id = ? AND thread_id = ?
+                    """,
+                    (checkpoint_id, now, workspace_id, thread_id),
+                )
 
     def list_checkpoints(
         self,
@@ -860,6 +972,276 @@ class SqliteWalStore:
                 (count + 1, now, bucket_key),
             )
             return True, max(0, max_requests - (count + 1)), reset_in
+
+    def claim_thread_for_resume(
+        self,
+        workspace_id: str,
+        thread_id: str,
+        expected_checkpoint_id: str | None = None,
+    ) -> tuple[bool, str | None]:
+        now = _now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                cur = conn.execute(
+                    """
+                    UPDATE threads
+                    SET status = 'running', updated_at = ?
+                    WHERE workspace_id = ?
+                      AND thread_id = ?
+                      AND status = 'interrupted'
+                      AND (? IS NULL OR current_checkpoint_id IS NULL OR current_checkpoint_id = ?)
+                    """,
+                    (now, workspace_id, thread_id, expected_checkpoint_id, expected_checkpoint_id),
+                )
+                if cur.rowcount == 1:
+                    conn.commit()
+                    return True, None
+                row = conn.execute(
+                    "SELECT status, current_checkpoint_id FROM threads WHERE workspace_id = ? AND thread_id = ? LIMIT 1",
+                    (workspace_id, thread_id),
+                ).fetchone()
+                conn.rollback()
+                if not row:
+                    return False, "Thread not found."
+                if row["status"] != "interrupted":
+                    return False, f"Thread is in status '{row['status']}' and cannot be resumed."
+                return False, f"Checkpoint mismatch: head is '{row['current_checkpoint_id']}'."
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def delete_checkpoint(
+        self,
+        workspace_id: str,
+        thread_id: str,
+        checkpoint_ns: str,
+        checkpoint_id: str,
+    ) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM checkpoints
+                WHERE workspace_id = ? AND thread_id = ? AND checkpoint_ns = ? AND checkpoint_id = ?
+                """,
+                (workspace_id, thread_id, checkpoint_ns or "", checkpoint_id),
+            )
+            return cur.rowcount > 0
+
+    def get_idempotency(
+        self,
+        workspace_id: str,
+        scope: str,
+        idempotency_key: str,
+    ) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT request_hash, status_code, response_json, created_at
+                FROM idempotency_records
+                WHERE workspace_id = ? AND scope = ? AND idempotency_key = ?
+                LIMIT 1
+                """,
+                (workspace_id, scope, idempotency_key),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "request_hash": row["request_hash"],
+            "status_code": int(row["status_code"]),
+            "response_json": json.loads(row["response_json"] or "{}"),
+            "created_at": row["created_at"],
+        }
+
+    def save_idempotency(
+        self,
+        workspace_id: str,
+        scope: str,
+        idempotency_key: str,
+        request_hash: str,
+        status_code: int,
+        response_json: dict[str, Any],
+    ) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO idempotency_records (
+                  workspace_id, scope, idempotency_key, request_hash, status_code, response_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    workspace_id,
+                    scope,
+                    idempotency_key,
+                    request_hash,
+                    int(status_code),
+                    json.dumps(response_json, default=str),
+                    _now_iso(),
+                ),
+            )
+
+    def record_webhook_delivery(
+        self,
+        workspace_id: str,
+        thread_id: str,
+        event_type: str,
+        target_url_redacted: str,
+        payload_json: dict[str, Any],
+        status: str,
+        attempts: int = 1,
+        http_status: int | None = None,
+        last_error: str | None = None,
+        delivery_id: str | None = None,
+    ) -> dict[str, Any]:
+        did = delivery_id or f"whd_{hashlib.sha256(f'{workspace_id}:{thread_id}:{event_type}:{time.time_ns()}'.encode()).hexdigest()[:16]}"
+        now = _now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO webhook_deliveries (
+                  delivery_id, workspace_id, thread_id, event_type, target_url_redacted,
+                  payload_json, status, attempts, http_status, last_error, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (delivery_id) DO UPDATE SET
+                  status = excluded.status,
+                  attempts = excluded.attempts,
+                  http_status = excluded.http_status,
+                  last_error = excluded.last_error,
+                  updated_at = excluded.updated_at
+                WHERE webhook_deliveries.workspace_id = excluded.workspace_id
+                """,
+                (
+                    did,
+                    workspace_id,
+                    thread_id,
+                    event_type,
+                    target_url_redacted,
+                    json.dumps(payload_json, default=str),
+                    status,
+                    max(1, int(attempts)),
+                    http_status,
+                    last_error,
+                    now,
+                    now,
+                ),
+            )
+        return self.get_webhook_delivery(workspace_id, did) or {
+            "delivery_id": did,
+            "thread_id": thread_id,
+            "event_type": event_type,
+            "target_url_redacted": target_url_redacted,
+            "payload_json": payload_json,
+            "status": status,
+            "attempts": max(1, int(attempts)),
+            "http_status": http_status,
+            "last_error": last_error,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    def list_webhook_deliveries(
+        self,
+        workspace_id: str,
+        thread_id: str,
+    ) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT delivery_id, thread_id, event_type, target_url_redacted, payload_json,
+                       status, attempts, http_status, last_error, created_at, updated_at
+                FROM webhook_deliveries
+                WHERE workspace_id = ? AND thread_id = ?
+                ORDER BY created_at DESC
+                """,
+                (workspace_id, thread_id),
+            ).fetchall()
+        return [
+            {
+                "delivery_id": r["delivery_id"],
+                "thread_id": r["thread_id"],
+                "event_type": r["event_type"],
+                "target_url_redacted": r["target_url_redacted"],
+                "payload_json": json.loads(r["payload_json"] or "{}"),
+                "status": r["status"],
+                "attempts": int(r["attempts"]),
+                "http_status": r["http_status"],
+                "last_error": r["last_error"],
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+
+    def get_webhook_delivery(
+        self,
+        workspace_id: str,
+        delivery_id: str,
+    ) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            r = conn.execute(
+                """
+                SELECT delivery_id, thread_id, event_type, target_url_redacted, payload_json,
+                       status, attempts, http_status, last_error, created_at, updated_at
+                FROM webhook_deliveries
+                WHERE workspace_id = ? AND delivery_id = ?
+                LIMIT 1
+                """,
+                (workspace_id, delivery_id),
+            ).fetchone()
+        if not r:
+            return None
+        return {
+            "delivery_id": r["delivery_id"],
+            "thread_id": r["thread_id"],
+            "event_type": r["event_type"],
+            "target_url_redacted": r["target_url_redacted"],
+            "payload_json": json.loads(r["payload_json"] or "{}"),
+            "status": r["status"],
+            "attempts": int(r["attempts"]),
+            "http_status": r["http_status"],
+            "last_error": r["last_error"],
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+
+    def put_state_blob(
+        self,
+        workspace_id: str,
+        blob_hash: str,
+        payload_json: Any,
+    ) -> int:
+        encoded = json.dumps(payload_json, sort_keys=True, separators=(",", ":"), default=str)
+        byte_size = len(encoded.encode("utf-8"))
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO state_blobs (workspace_id, blob_hash, payload_json, byte_size, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (workspace_id, blob_hash, encoded, byte_size, _now_iso()),
+            )
+        return byte_size
+
+    def get_state_blob(
+        self,
+        workspace_id: str,
+        blob_hash: str,
+    ) -> Any | None:
+        with self._lock, self._connect() as conn:
+            r = conn.execute(
+                """
+                SELECT payload_json FROM state_blobs
+                WHERE workspace_id = ? AND blob_hash = ?
+                LIMIT 1
+                """,
+                (workspace_id, blob_hash),
+            ).fetchone()
+        if not r:
+            return None
+        return json.loads(r["payload_json"])
 
 
 class SupabaseStore:
@@ -1249,6 +1631,187 @@ class SupabaseStore:
             return True, max(0, max_requests - 1), window_seconds
         r = rows[0]
         return bool(r["allowed"]), int(r["remaining"]), int(r["reset_in_seconds"])
+
+    def claim_thread_for_resume(
+        self,
+        workspace_id: str,
+        thread_id: str,
+        expected_checkpoint_id: str | None = None,
+    ) -> tuple[bool, str | None]:
+        rows = (
+            self._rpc(
+                "graphops_claim_thread_for_resume",
+                {
+                    "p_workspace_id": workspace_id,
+                    "p_thread_id": thread_id,
+                    "p_expected_checkpoint_id": expected_checkpoint_id,
+                },
+            )
+            or []
+        )
+        if not rows:
+            return False, "Failed to claim thread for resume."
+        return bool(rows[0]["claimed"]), rows[0].get("conflict_reason")
+
+    def delete_checkpoint(
+        self,
+        workspace_id: str,
+        thread_id: str,
+        checkpoint_ns: str,
+        checkpoint_id: str,
+    ) -> bool:
+        return bool(
+            self._rpc(
+                "graphops_delete_checkpoint",
+                {
+                    "p_workspace_id": workspace_id,
+                    "p_thread_id": thread_id,
+                    "p_checkpoint_ns": checkpoint_ns or "",
+                    "p_checkpoint_id": checkpoint_id,
+                },
+            )
+        )
+
+    def get_idempotency(
+        self,
+        workspace_id: str,
+        scope: str,
+        idempotency_key: str,
+    ) -> dict[str, Any] | None:
+        rows = (
+            self._rpc(
+                "graphops_get_idempotency",
+                {
+                    "p_workspace_id": workspace_id,
+                    "p_scope": scope,
+                    "p_idempotency_key": idempotency_key,
+                },
+            )
+            or []
+        )
+        return dict(rows[0]) if rows else None
+
+    def save_idempotency(
+        self,
+        workspace_id: str,
+        scope: str,
+        idempotency_key: str,
+        request_hash: str,
+        status_code: int,
+        response_json: dict[str, Any],
+    ) -> None:
+        self._rpc(
+            "graphops_save_idempotency",
+            {
+                "p_workspace_id": workspace_id,
+                "p_scope": scope,
+                "p_idempotency_key": idempotency_key,
+                "p_request_hash": request_hash,
+                "p_status_code": int(status_code),
+                "p_response_json": response_json,
+            },
+        )
+
+    def record_webhook_delivery(
+        self,
+        workspace_id: str,
+        thread_id: str,
+        event_type: str,
+        target_url_redacted: str,
+        payload_json: dict[str, Any],
+        status: str,
+        attempts: int = 1,
+        http_status: int | None = None,
+        last_error: str | None = None,
+        delivery_id: str | None = None,
+    ) -> dict[str, Any]:
+        did = delivery_id or f"whd_{hashlib.sha256(f'{workspace_id}:{thread_id}:{event_type}:{time.time_ns()}'.encode()).hexdigest()[:16]}"
+        self._rpc(
+            "graphops_record_webhook_delivery",
+            {
+                "p_delivery_id": did,
+                "p_workspace_id": workspace_id,
+                "p_thread_id": thread_id,
+                "p_event_type": event_type,
+                "p_target_url_redacted": target_url_redacted,
+                "p_payload_json": payload_json,
+                "p_status": status,
+                "p_attempts": max(1, int(attempts)),
+                "p_http_status": http_status,
+                "p_last_error": last_error,
+            },
+        )
+        return self.get_webhook_delivery(workspace_id, did) or {
+            "delivery_id": did,
+            "thread_id": thread_id,
+            "event_type": event_type,
+            "target_url_redacted": target_url_redacted,
+            "payload_json": payload_json,
+            "status": status,
+            "attempts": max(1, int(attempts)),
+            "http_status": http_status,
+            "last_error": last_error,
+        }
+
+    def list_webhook_deliveries(
+        self,
+        workspace_id: str,
+        thread_id: str,
+    ) -> list[dict[str, Any]]:
+        return (
+            self._rpc(
+                "graphops_list_webhook_deliveries",
+                {"p_workspace_id": workspace_id, "p_thread_id": thread_id},
+            )
+            or []
+        )
+
+    def get_webhook_delivery(
+        self,
+        workspace_id: str,
+        delivery_id: str,
+    ) -> dict[str, Any] | None:
+        rows = (
+            self._rpc(
+                "graphops_get_webhook_delivery",
+                {"p_workspace_id": workspace_id, "p_delivery_id": delivery_id},
+            )
+            or []
+        )
+        return dict(rows[0]) if rows else None
+
+    def put_state_blob(
+        self,
+        workspace_id: str,
+        blob_hash: str,
+        payload_json: Any,
+    ) -> int:
+        encoded = json.dumps(payload_json, sort_keys=True, separators=(",", ":"), default=str)
+        byte_size = len(encoded.encode("utf-8"))
+        self._rpc(
+            "graphops_put_state_blob",
+            {
+                "p_workspace_id": workspace_id,
+                "p_blob_hash": blob_hash,
+                "p_payload_json": payload_json,
+                "p_byte_size": byte_size,
+            },
+        )
+        return byte_size
+
+    def get_state_blob(
+        self,
+        workspace_id: str,
+        blob_hash: str,
+    ) -> Any | None:
+        rows = (
+            self._rpc(
+                "graphops_get_state_blob",
+                {"p_workspace_id": workspace_id, "p_blob_hash": blob_hash},
+            )
+            or []
+        )
+        return rows[0]["payload_json"] if rows else None
 
 
 def build_store(settings: Settings) -> GraphOpsStore:

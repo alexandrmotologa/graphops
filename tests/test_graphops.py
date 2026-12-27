@@ -14,16 +14,24 @@ from graphops import server as server_mod
 from graphops.authority import (
     AUTHORITY_POLICY_VERSION,
     ROLE_MAX_PAYOUT_CENTS,
+    sign_hs256_jwt,
     sign_inbound_hmac,
     upcast_checkpoint_state,
 )
 from graphops.config import Settings
-from graphops.graph import GRAPH_TOPOLOGY_VERSION, GraphOpsEngine
+from graphops.graph import (
+    GRAPH_TOPOLOGY_VERSION,
+    V1_GRAPH_TOPOLOGY_VERSION,
+    GraphOpsEngine,
+)
 from graphops.rag import retrieve_policy_clauses
 from graphops.server import app as fastapi_app
+from graphops.state import OrderRecord
 from graphops.store import SqliteWalStore
 from graphops.tools import (
+    build_approval_receipt_record,
     classify_intent_deterministic,
+    evaluate_policy_guard,
     extract_amount_cents,
     extract_order_id,
     has_negative_amount,
@@ -1980,3 +1988,751 @@ def test_callback_malformed_json_with_key_id_returns_401_before_400(
         content=b"{malformed-json",
     )
     assert resp.status_code == 401
+
+
+def test_v2_parallel_send_workers_merge_without_overwrite(tmp_path: Path) -> None:
+    engine = _make_engine(tmp_path)
+    ws = "ws_v2_parallel"
+    paused = engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    latest_state = paused["checkpoints"][-1]["state"]
+    findings = latest_state["parallel_findings"]
+    branches = {f["branch"] for f in findings}
+    assert branches == {
+        "fraud_velocity_check",
+        "carrier_claim_check",
+        "customer_tenure_check",
+    }
+    visited = latest_state["visited_nodes"]
+    assert "risk_aggregator" in visited
+    assert visited.index("risk_aggregator") < visited.index("action_guard")
+    obs_branches = {
+        obs["data"]["branch"]
+        for obs in latest_state["tool_observations"]
+        if obs["tool_name"] == "parallel_risk_check"
+    }
+    assert obs_branches == branches
+
+    # Verify parallel risk_delta propagates into action_guard risk_score instead of being overwritten
+    elevated = engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8120 arrived damaged, issue a $42 refund.",
+    )
+    elev_state = elevated["checkpoints"][-1]["state"]
+    elev_deltas = round(
+        sum(float(f.get("risk_delta") or 0.0) for f in elev_state["parallel_findings"]),
+        3,
+    )
+    assert elev_deltas > 0.0
+    elev_order = OrderRecord(**elev_state["order_snapshot"])
+    elev_clauses = elev_state["retrieved_clauses"]
+    elev_window, elev_limit = resolve_effective_policy_bounds(
+        intent=elev_state["intent"],
+        user_message=elev_state["user_message"],
+        clauses=elev_clauses,
+        prior_refunds_90d=elev_order.prior_refunds_90d,
+    )
+    _, base_risk, _ = evaluate_policy_guard(
+        intent=elev_state["intent"],
+        requested_amount_cents=int(elev_state["requested_amount_cents"]),
+        order=elev_order,
+        effective_tier=elev_order.customer_tier,
+        policy_window_days=elev_window,
+        top_cosine_score=float(elev_clauses[0]["cosine_score"]) if elev_clauses else 0.0,
+        auto_limit_cents=elev_limit,
+        policy_override_note=elev_state.get("policy_override_note"),
+        negative_amount_detected=has_negative_amount(elev_state["user_message"]),
+    )
+    expected_risk = round(min(1.0, base_risk + elev_deltas), 3)
+    assert elev_state["risk_score"] == expected_risk
+    assert elev_state["risk_score"] > base_risk
+
+
+def test_fork_wipes_parallel_findings_and_dual_control_state(tmp_path: Path) -> None:
+    engine = _make_engine(tmp_path)
+    ws = "ws_v2_fork_dc"
+    p1 = engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-9920 hardware failed on day 6, refund $1,250.00.",
+    )
+    assert p1["thread"]["status"] == "interrupted"
+    assert p1["pending_interrupt"]["dual_control_required"] is True
+    assert p1["pending_interrupt"]["approval_stage"] == "awaiting_first"
+    tid = p1["thread"]["thread_id"]
+
+    # Clear stage 1 -> pauses at Gate 2
+    p2 = engine.resume_thread_sync(
+        workspace_id=ws,
+        thread_id=tid,
+        decision="approved",
+        reviewer_name="Elena Vance",
+        authority_role="finance_controller",
+        actor_id="fc:elena",
+    )
+    assert p2["thread"]["status"] == "interrupted"
+    assert p2["thread"]["outcome"] == "awaiting_second_signoff"
+    assert p2["pending_interrupt"]["approval_stage"] == "awaiting_second"
+
+    # Fork from second_hitl_pause checkpoint: must wipe dual-control fields & parallel_findings & receipts
+    stage2_cp = p2["checkpoints"][-1]
+    forked = engine.fork_thread(
+        workspace_id=ws,
+        source_thread_id=tid,
+        checkpoint_id=stage2_cp["checkpoint_id"],
+        patch={"order_id": "ORD-9012", "requested_amount_cents": 3_850, "customer_tier_override": "plus"},
+        title="Downgraded Fork",
+    )
+    f_state = forked["checkpoints"][-1]["state"]
+    assert forked["thread"]["outcome"] == "auto_approved"
+    assert f_state.get("dual_control_required") is False
+    assert f_state.get("first_approver_actor_id") is None
+    assert f_state.get("first_approval_receipt_hash") is None
+    assert f_state.get("second_approver_actor_id") is None
+    assert not any(
+        obs["tool_name"] in ("record_hitl_approval_receipt", "parallel_risk_check")
+        and obs.get("data", {}).get("stage") == "stage_1"
+        for obs in f_state["tool_observations"]
+    )
+
+
+def test_dual_control_requires_two_distinct_approvers_and_cap_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "dc_v2.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    client = TestClient(fastapi_app)
+    headers = {"X-Workspace-Id": "ws_dc_v2"}
+    created = client.post(
+        "/api/threads",
+        headers=headers,
+        json={"message": "Order #ORD-9920 enterprise hardware failed. Refund $1,250.00."},
+    )
+    assert created.status_code == 200
+    tid = created.json()["thread"]["thread_id"]
+    assert created.json()["pending_interrupt"]["dual_control_required"] is True
+
+    # Stage 1: Finance Controller modifies cap down to $1,000.00
+    s1 = client.post(
+        f"/api/threads/{tid}/resume",
+        headers=headers,
+        json={
+            "decision": "modified",
+            "reviewer_name": "Elena Vance",
+            "actor_id": "fc:elena",
+            "authority_role": "finance_controller",
+            "modified_amount_cents": 100_000,
+        },
+    )
+    assert s1.status_code == 200
+    assert s1.json()["thread"]["status"] == "interrupted"
+    assert s1.json()["thread"]["outcome"] == "awaiting_second_signoff"
+
+    # Stage 2a: Non-finance_controller -> 403
+    bad_role = client.post(
+        f"/api/threads/{tid}/resume",
+        headers=headers,
+        json={
+            "decision": "approved",
+            "reviewer_name": "Ops Lead",
+            "actor_id": "ops:bob",
+            "authority_role": "ops_lead",
+        },
+    )
+    assert bad_role.status_code == 403
+
+    # Stage 2b: Same actor ID as stage 1 -> 403 (4-Eyes!)
+    same_actor = client.post(
+        f"/api/threads/{tid}/resume",
+        headers=headers,
+        json={
+            "decision": "approved",
+            "reviewer_name": "Elena Vance",
+            "actor_id": "fc:elena",
+            "authority_role": "finance_controller",
+        },
+    )
+    assert same_actor.status_code == 403
+    assert "distinct" in same_actor.json()["detail"].lower()
+
+    # Stage 2c: Raising payout above stage-1 cap -> 400
+    bump_amt = client.post(
+        f"/api/threads/{tid}/resume",
+        headers=headers,
+        json={
+            "decision": "modified",
+            "reviewer_name": "Marcus Holloway",
+            "actor_id": "fc:marcus",
+            "authority_role": "finance_controller",
+            "modified_amount_cents": 120_000,
+        },
+    )
+    assert bump_amt.status_code == 400
+
+    # Stage 2d: Distinct finance_controller lowering/keeping cap succeeds with chained receipts
+    ok = client.post(
+        f"/api/threads/{tid}/resume",
+        headers=headers,
+        json={
+            "decision": "modified",
+            "reviewer_name": "Marcus Holloway",
+            "actor_id": "fc:marcus",
+            "authority_role": "finance_controller",
+            "modified_amount_cents": 95_000,
+        },
+    )
+    assert ok.status_code == 200
+    final_state = ok.json()["checkpoints"][-1]["state"]
+    assert ok.json()["thread"]["status"] == "completed"
+    assert final_state["approval_stage"] == "quorum_met"
+    assert final_state["approved_amount_cents"] == 95_000
+    assert final_state["first_approver_actor_id"] == "fc:elena"
+    assert final_state["second_approver_actor_id"] == "fc:marcus"
+    rcpts = [
+        o for o in final_state["tool_observations"] if o["tool_name"] == "record_hitl_approval_receipt"
+    ]
+    assert len(rcpts) == 2
+    assert rcpts[1]["data"]["first_approval_receipt_hash"] == rcpts[0]["data"]["payload_digest"]
+
+
+def test_dual_control_tampered_stage_receipt_fails_closed(tmp_path: Path) -> None:
+    engine = _make_engine(tmp_path)
+    ws = "ws_dc_tamper"
+    p1 = engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-9920 hardware failed on day 6, refund $1,250.00.",
+    )
+    tid = p1["thread"]["thread_id"]
+    p2 = engine.resume_thread_sync(
+        workspace_id=ws,
+        thread_id=tid,
+        decision="approved",
+        reviewer_name="Elena Vance",
+        authority_role="finance_controller",
+        actor_id="fc:elena",
+    )
+    assert p2["pending_interrupt"]["approval_stage"] == "awaiting_second"
+
+    cfg = engine._config(ws, tid)
+    engine.graph.update_state(
+        cfg,
+        {
+            "hitl_decision": "approved",
+            "hitl_reviewer": "Marcus Holloway",
+            "hitl_actor_id": "fc:marcus",
+            "second_approver_actor_id": "fc:marcus",
+            "approval_stage": "quorum_met",
+            "approved_amount_cents": 125_000,
+            "hitl_approval_payload_hash": "a" * 64,
+            "next_node": "execute",
+        },
+        as_node="second_hitl_pause",
+    )
+    out = engine.graph.invoke(None, cfg)
+    assert out["outcome"] == "blocked_unverified_approval"
+    assert out["approved_amount_cents"] == 0
+    assert not any(o["tool_name"] == "issue_ledger_adjustment" for o in out["tool_observations"])
+
+    # Even with a structurally valid chained stage-2 receipt, exceeding first_approved_amount_cents must fail closed
+    p3 = engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-9920 hardware failed on day 6, refund $1,250.00.",
+    )
+    tid3 = p3["thread"]["thread_id"]
+    p4 = engine.resume_thread_sync(
+        workspace_id=ws,
+        thread_id=tid3,
+        decision="approved",
+        reviewer_name="Elena Vance",
+        authority_role="finance_controller",
+        actor_id="fc:elena",
+    )
+    s4 = p4["checkpoints"][-1]["state"]
+    escalated_amt = int(s4["first_approved_amount_cents"]) + 5_000
+    forged_rec, forged_digest = build_approval_receipt_record(
+        thread_id=tid3,
+        order_id=s4["order_id"],
+        approved_amount_cents=escalated_amt,
+        order_state_hash=s4["order_state_hash"],
+        decision="approved",
+        actor_id="fc:marcus",
+        authority_policy_version=s4.get("authority_policy_version"),
+        first_approval_receipt_hash=s4.get("first_approval_receipt_hash"),
+        stage="stage_2",
+    )
+    cfg3 = engine._config(ws, tid3)
+    engine.graph.update_state(
+        cfg3,
+        {
+            "hitl_decision": "approved",
+            "hitl_reviewer": "Marcus Holloway",
+            "hitl_actor_id": "fc:marcus",
+            "second_approver_actor_id": "fc:marcus",
+            "approval_stage": "quorum_met",
+            "approved_amount_cents": escalated_amt,
+            "hitl_approval_payload_hash": forged_digest,
+            "tool_observations": [*list(s4["tool_observations"]), forged_rec.model_dump()],
+            "next_node": "execute",
+        },
+        as_node="second_hitl_pause",
+    )
+    out3 = engine.graph.invoke(None, cfg3)
+    assert out3["outcome"] == "blocked_unverified_approval"
+    assert out3["approved_amount_cents"] == 0
+    assert not any(o["tool_name"] == "issue_ledger_adjustment" for o in out3["tool_observations"])
+    assert any(
+        o["tool_name"] == "verify_approval_receipt"
+        and o["status"] == "blocked"
+        and "stage-1 cap" in o["output_summary"].lower()
+        for o in out3["tool_observations"]
+    )
+
+
+def test_atomic_cas_claim_and_idempotency_key_replay_semantics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "cas_v2.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    ws = "ws_cas_v2"
+    paused = test_engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid = paused["thread"]["thread_id"]
+    head_id = paused["checkpoints"][-1]["checkpoint_id"]
+
+    # Direct CAS double-claim test
+    ok1, err1 = test_store.claim_thread_for_resume(ws, tid, head_id)
+    assert ok1 is True and err1 is None
+    ok2, err2 = test_store.claim_thread_for_resume(ws, tid, head_id)
+    assert ok2 is False and err2 is not None
+
+    # Restore interrupted status to test HTTP Idempotency-Key semantics
+    th = test_store.get_thread(ws, tid)
+    assert th is not None
+    test_store.upsert_thread(ws, th.model_copy(update={"status": "interrupted"}))
+
+    client = TestClient(fastapi_app)
+    payload = {
+        "decision": "approved",
+        "reviewer_name": "Ops Lead",
+        "authority_role": "ops_lead",
+    }
+    r1 = client.post(
+        f"/api/threads/{tid}/resume",
+        headers={"X-Workspace-Id": ws, "Idempotency-Key": "idem-key-123"},
+        json=payload,
+    )
+    assert r1.status_code == 200
+
+    # Same key + same payload returns cached 200 without 409
+    r2 = client.post(
+        f"/api/threads/{tid}/resume",
+        headers={"X-Workspace-Id": ws, "Idempotency-Key": "idem-key-123"},
+        json=payload,
+    )
+    assert r2.status_code == 200
+    assert r2.json()["thread"]["thread_id"] == tid
+
+    # Same key + different payload returns 409
+    r3 = client.post(
+        f"/api/threads/{tid}/resume",
+        headers={"X-Workspace-Id": ws, "Idempotency-Key": "idem-key-123"},
+        json={**payload, "decision": "rejected"},
+    )
+    assert r3.status_code == 409
+
+
+def test_webhook_delivery_log_records_failures_and_retry_validates_ssrf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempts_seen: list[str] = []
+
+    def _fake_send(url: str, secret: str, payload: dict, timeout: float = 4.0) -> tuple[bool, str]:
+        attempts_seen.append(url)
+        if len(attempts_seen) == 1:
+            return False, "HTTP 502"
+        return True, "HTTP 200"
+
+    monkeypatch.setattr("graphops.graph.send_escalation_webhook", _fake_send)
+    monkeypatch.setattr("graphops.graph.validate_webhook_url", lambda u: (u.startswith("https://"), "Blocked non-HTTPS"))
+
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "whd_v2.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="https://hooks.example.com/alert?token=supersecret#frag",
+        webhook_hmac_secret="hook-sec",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    ws = "ws_whd_v2"
+    paused = test_engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid = paused["thread"]["thread_id"]
+    client = TestClient(fastapi_app)
+    listed = client.get(f"/api/threads/{tid}/webhooks", headers={"X-Workspace-Id": ws})
+    assert listed.status_code == 200
+    deliveries = listed.json()["deliveries"]
+    assert len(deliveries) == 1
+    d = deliveries[0]
+    assert d["status"] == "failed"
+    assert d["http_status"] == 502
+    assert "supersecret" not in d["target_url_redacted"]
+    assert d["target_url_redacted"] == "https://hooks.example.com/alert"
+
+    retried = client.post(
+        f"/api/webhooks/{d['delivery_id']}/retry",
+        headers={"X-Workspace-Id": ws},
+    )
+    assert retried.status_code == 200
+    rd = retried.json()["delivery"]
+    assert rd["status"] == "delivered"
+    assert rd["attempts"] == 2
+    assert rd["http_status"] == 200
+
+    # SSRF validation blocks retry when webhook URL switches to http://
+    bad_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=test_settings.sqlite_path,
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="http://127.0.0.1/evil",
+        webhook_hmac_secret="hook-sec",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+    )
+    bad_engine = GraphOpsEngine(store=test_store, settings=bad_settings)
+    monkeypatch.setattr(server_mod, "settings", bad_settings)
+    monkeypatch.setattr(server_mod, "engine", bad_engine)
+    blocked = client.post(
+        f"/api/webhooks/{d['delivery_id']}/retry",
+        headers={"X-Workspace-Id": ws},
+    )
+    assert blocked.status_code == 400
+
+
+def test_checkpoint_compaction_prunes_dedups_and_hydrates_reads_and_forks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "cmp_v2.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    client = TestClient(fastapi_app)
+    ws = "ws_cmp_v2"
+    headers = {"X-Workspace-Id": ws}
+
+    # Interrupted threads must return 409 Conflict
+    paused = test_engine.run_thread_sync(
+        workspace_id=ws,
+        message="Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+    )
+    tid = paused["thread"]["thread_id"]
+    deny = client.post(f"/api/threads/{tid}/compact", headers=headers)
+    assert deny.status_code == 409
+
+    # Complete thread, then compact
+    test_engine.resume_thread_sync(ws, tid, "approved", "Ops Lead", authority_role="ops_lead")
+    before_cps = test_store.list_checkpoints(ws, tid, "", limit=200)
+    res = client.post(f"/api/threads/{tid}/compact", headers=headers)
+    assert res.status_code == 200
+    body = res.json()
+    assert body["kept_checkpoints"] <= len(before_cps)
+    assert body["reclaimed_bytes"] > 0
+
+    # Raw stored non-head checkpoints contain $blob_ref pointers, while read API hydrates transparently
+    after_raw = test_store.list_checkpoints(ws, tid, "", limit=200)
+    has_blob_ref = any(
+        isinstance(r["state_json"].get("retrieved_clauses"), dict)
+        and "$blob_ref" in r["state_json"]["retrieved_clauses"]
+        for r in after_raw[:-1]
+    )
+    assert has_blob_ref is True
+
+    detail = test_engine.get_thread_detail(ws, tid)
+    assert all(
+        not (
+            isinstance(cp["state"].get("retrieved_clauses"), dict)
+            and "$blob_ref" in cp["state"]["retrieved_clauses"]
+        )
+        for cp in detail["checkpoints"]
+    )
+
+    # Signed compliance bundle export works
+    bundle_resp = client.get(f"/api/threads/{tid}/export?format=signed_bundle", headers=headers)
+    assert bundle_resp.status_code == 200
+    bundle = bundle_resp.json()
+    assert bundle["bundle_sha256"]
+    assert bundle["signature_alg"] == "SHA256-UNKEYED-DEMO"
+
+
+def test_v1_paused_checkpoint_drains_cleanly_on_v2_runtime(tmp_path: Path) -> None:
+    engine = _make_engine(tmp_path)
+    ws = "ws_v1_drain"
+    # Simulate a thread created and paused on the legacy v1 linear topology
+    assert V1_GRAPH_TOPOLOGY_VERSION != GRAPH_TOPOLOGY_VERSION
+    assert V1_GRAPH_TOPOLOGY_VERSION in engine._graph_builders
+
+    tid = "thr_v1legacy01"
+    cfg = engine._config(ws, tid)
+    initial_v1 = {
+        "schema_version": 5,
+        "graph_version": V1_GRAPH_TOPOLOGY_VERSION,
+        "thread_id": tid,
+        "workspace_id": ws,
+        "user_message": "Order #ORD-8841 arrived damaged on day 9, issue a $180 refund.",
+        "order_id": "ORD-8841",
+        "requested_amount_cents": 18_000,
+        "approved_amount_cents": 0,
+        "retrieved_clauses": [],
+        "tool_observations": [],
+        "risk_score": 0.0,
+        "risk_reasons": [],
+        "hitl_required": False,
+        "step_count": 0,
+        "visited_nodes": [],
+        "execution_mode": "deterministic_fallback",
+        "rate_limited": False,
+    }
+    engine.store.ensure_workspace(ws)
+    for _ in engine._stream_graph_execution(
+        workspace_id=ws,
+        thread_id=tid,
+        graph_input=initial_v1,
+        title="Legacy v1 Paused",
+        initial_message=initial_v1["user_message"],
+        compiled_graph=engine.v1_graph,
+    ):
+        pass
+
+    paused = engine.get_thread_detail(ws, tid)
+    assert paused["thread"]["status"] == "interrupted"
+    assert paused["latest_state"]["graph_version"] == V1_GRAPH_TOPOLOGY_VERSION
+
+    # Resume through v2 engine; must drain cleanly via v1 registered builder
+    resumed = engine.resume_thread_sync(
+        workspace_id=ws,
+        thread_id=tid,
+        decision="approved",
+        reviewer_name="Ops Lead",
+        authority_role="ops_lead",
+    )
+    assert resumed["thread"]["status"] == "completed"
+    assert resumed["checkpoints"][-1]["state"]["resumed_via_graph_version"] == V1_GRAPH_TOPOLOGY_VERSION
+    assert "risk_aggregator" not in resumed["checkpoints"][-1]["state"]["visited_nodes"]
+    assert cfg["configurable"]["thread_id"] == tid
+
+
+def test_oidc_hs256_mode_enforces_jwt_claims_and_fails_closed_in_prod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    jwt_secret = "super-secret-oidc-hs256-key-v20"
+    test_settings = Settings(
+        env="test",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "oidc_v2.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="test-salt",
+        allowed_origins=("http://localhost:3000",),
+        auth_mode="oidc_hs256",
+        jwt_secret=jwt_secret,
+        jwt_issuer="https://idp.example.test",
+        jwt_audience="graphops-api",
+    )
+    test_store = SqliteWalStore(test_settings.sqlite_path)
+    test_engine = GraphOpsEngine(store=test_store, settings=test_settings)
+    monkeypatch.setattr(server_mod, "settings", test_settings)
+    monkeypatch.setattr(server_mod, "store", test_store)
+    monkeypatch.setattr(server_mod, "engine", test_engine)
+
+    client = TestClient(fastapi_app)
+    ws = "ws_oidc_v2"
+    tid = client.post(
+        "/api/threads",
+        headers={"X-Workspace-Id": ws},
+        json={"message": "Order #ORD-8841 arrived damaged on day 9, issue a $180 refund."},
+    ).json()["thread"]["thread_id"]
+
+    # Missing Bearer JWT -> 401
+    no_jwt = client.post(
+        f"/api/threads/{tid}/resume",
+        headers={"X-Workspace-Id": ws},
+        json={"decision": "approved", "reviewer_name": "Self Asserted", "authority_role": "finance_controller"},
+    )
+    assert no_jwt.status_code == 401
+
+    # Valid JWT for support_l2 attempting to spoof finance_controller in body -> 403!
+    now = int(time.time())
+    # Non-numeric exp claim must return 401 (never unhandled 500)
+    bad_exp_jwt = sign_hs256_jwt(
+        {
+            "sub": "oidc:bad-exp",
+            "role": "ops_lead",
+            "iss": "https://idp.example.test",
+            "aud": "graphops-api",
+            "exp": "not-a-number",
+        },
+        jwt_secret,
+    )
+    bad_exp_resp = client.post(
+        f"/api/threads/{tid}/resume",
+        headers={"X-Workspace-Id": ws, "Authorization": f"Bearer {bad_exp_jwt}"},
+        json={"decision": "approved", "reviewer_name": "Bad Exp"},
+    )
+    assert bad_exp_resp.status_code == 401
+    assert "malformed jwt numeric claim" in bad_exp_resp.json()["detail"].lower()
+
+    low_jwt = sign_hs256_jwt(
+        {
+            "sub": "oidc:alice",
+            "role": "support_l2",
+            "iss": "https://idp.example.test",
+            "aud": "graphops-api",
+            "exp": now + 300,
+        },
+        jwt_secret,
+    )
+    spoof = client.post(
+        f"/api/threads/{tid}/resume",
+        headers={"X-Workspace-Id": ws, "Authorization": f"Bearer {low_jwt}"},
+        json={"decision": "approved", "reviewer_name": "Alice", "authority_role": "finance_controller"},
+    )
+    assert spoof.status_code == 403
+
+    # Valid JWT for ops_lead succeeds and records verified sub & oidc_jwt auth method
+    ops_jwt = sign_hs256_jwt(
+        {
+            "sub": "oidc:ops-lead-9",
+            "role": "ops_lead",
+            "iss": "https://idp.example.test",
+            "aud": "graphops-api",
+            "exp": now + 300,
+        },
+        jwt_secret,
+    )
+    ok = client.post(
+        f"/api/threads/{tid}/resume",
+        headers={"X-Workspace-Id": ws, "Authorization": f"Bearer {ops_jwt}"},
+        json={"decision": "approved", "reviewer_name": "Ops Lead"},
+    )
+    assert ok.status_code == 200
+    final_state = ok.json()["checkpoints"][-1]["state"]
+    assert final_state["hitl_actor_id"] == "oidc:ops-lead-9"
+    assert final_state["hitl_authority_role"] == "ops_lead"
+    assert final_state["hitl_auth_method"] == "oidc_jwt"
+
+    # Production without jwt_secret fails closed with 503
+    prod_settings = Settings(
+        env="production",
+        storage_mode="sqlite",
+        sqlite_path=tmp_path / "oidc_prod.db",
+        supabase_url="",
+        supabase_anon_key="",
+        database_url="",
+        gemini_api_key="",
+        gemini_model="gemini-2.5-flash",
+        openai_api_key="",
+        openai_model="gpt-4o-mini",
+        webhook_url="",
+        webhook_hmac_secret="",
+        ip_salt="prod-salt",
+        allowed_origins=("http://localhost:3000",),
+        auth_mode="oidc_hs256",
+        jwt_secret="",
+    )
+    monkeypatch.setattr(server_mod, "settings", prod_settings)
+    fail503 = client.post(
+        f"/api/threads/{tid}/resume",
+        headers={"X-Workspace-Id": ws},
+        json={"decision": "approved", "reviewer_name": "Ops Lead"},
+    )
+    assert fail503.status_code == 503

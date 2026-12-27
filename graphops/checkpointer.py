@@ -40,6 +40,24 @@ def _sanitize_for_json(obj: Any) -> Any:
         return {}
 
 
+def hydrate_state_blobs(
+    store: GraphOpsStore,
+    workspace_id: str,
+    state: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Resolve {'$blob_ref': '<hash>'} pointers produced by checkpoint compaction."""
+    if not isinstance(state, dict):
+        return {}
+    hydrated = dict(state)
+    for key, value in list(hydrated.items()):
+        if isinstance(value, dict) and "$blob_ref" in value and len(value) == 1:
+            blob_hash = str(value["$blob_ref"])
+            blob_data = store.get_state_blob(workspace_id, blob_hash)
+            if blob_data is not None:
+                hydrated[key] = blob_data
+    return hydrated
+
+
 def compute_state_deltas(prev_state: dict[str, Any] | None, curr_state: dict[str, Any]) -> list[StateDelta]:
     """Compute sorted field-level deltas between two consecutive checkpoint states."""
     before = prev_state or {}
@@ -96,7 +114,11 @@ class GraphOpsCheckpointSaver(BaseCheckpointSaver):
         if isinstance(checkpoint, dict) and isinstance(checkpoint.get("channel_values"), dict):
             checkpoint = {
                 **checkpoint,
-                "channel_values": upcast_checkpoint_state(checkpoint["channel_values"]),
+                "channel_values": hydrate_state_blobs(
+                    self.store,
+                    workspace_id,
+                    upcast_checkpoint_state(checkpoint["channel_values"]),
+                ),
             }
         metadata: CheckpointMetadata = _decode_typed(
             self.serde, str(row["metadata_type"]), str(row["metadata_b64"])

@@ -13,7 +13,7 @@ from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
+from langgraph.types import Command, Send, interrupt
 
 from graphops.ai_client import synthesize_final_response
 from graphops.authority import (
@@ -25,11 +25,16 @@ from graphops.authority import (
     compute_sla_status,
     evaluate_resume_authority,
     issue_scoped_resume_token,
+    requires_dual_control,
     resolve_pause_routing,
     upcast_checkpoint_state,
     verify_scoped_resume_token,
 )
-from graphops.checkpointer import GraphOpsCheckpointSaver, compute_state_deltas
+from graphops.checkpointer import (
+    GraphOpsCheckpointSaver,
+    compute_state_deltas,
+    hydrate_state_blobs,
+)
 from graphops.config import (
     AUTO_APPROVAL_LIMIT_CENTS,
     FORK_PATCH_ALLOWED_FIELDS,
@@ -68,9 +73,14 @@ from graphops.tools import (
     has_negative_amount,
     resolve_effective_policy_bounds,
 )
-from graphops.webhook import send_escalation_webhook
+from graphops.webhook import (
+    parse_http_status,
+    redact_webhook_url,
+    send_escalation_webhook,
+    validate_webhook_url,
+)
 
-GRAPH_NODES: list[dict[str, str]] = [
+V1_GRAPH_NODES: list[dict[str, str]] = [
     {"id": "supervisor", "label": "Supervisor", "role": "Route intake and enforce step ceiling"},
     {"id": "triage", "label": "Triage", "role": "Extract intent, order ID, and cents"},
     {"id": "policy_rag", "label": "Policy RAG", "role": "Hybrid pgvector + tsvector RRF search"},
@@ -83,7 +93,7 @@ GRAPH_NODES: list[dict[str, str]] = [
     {"id": "respond", "label": "Respond", "role": "Compile grounded resolution summary"},
 ]
 
-GRAPH_EDGES: list[dict[str, str]] = [
+V1_GRAPH_EDGES: list[dict[str, str]] = [
     {"from": "START", "to": "supervisor", "label": "intake"},
     {"from": "supervisor", "to": "triage", "label": "plan"},
     {"from": "supervisor", "to": "escalation_fallback", "label": "steps >= 12"},
@@ -95,6 +105,52 @@ GRAPH_EDGES: list[dict[str, str]] = [
     {"from": "action_guard", "to": "respond", "label": "info only"},
     {"from": "hitl_pause", "to": "execute", "label": "approve/modify"},
     {"from": "hitl_pause", "to": "reject_case", "label": "reject"},
+    {"from": "execute", "to": "respond", "label": "summary"},
+    {"from": "reject_case", "to": "respond", "label": "denial"},
+    {"from": "escalation_fallback", "to": "respond", "label": "fallback"},
+    {"from": "respond", "to": "END", "label": "done"},
+]
+
+GRAPH_NODES: list[dict[str, str]] = [
+    {"id": "supervisor", "label": "Supervisor", "role": "Route intake and enforce step ceiling"},
+    {"id": "triage", "label": "Triage", "role": "Extract intent, order ID, and cents"},
+    {"id": "policy_rag", "label": "Policy RAG", "role": "Hybrid pgvector + tsvector RRF search"},
+    {"id": "tool_lookup", "label": "Order Lookup", "role": "Read deterministic order ledger"},
+    {"id": "fraud_velocity_check", "label": "Fraud Velocity", "role": "Parallel check on 90d refunds and amount ratio"},
+    {"id": "carrier_claim_check", "label": "Carrier Risk", "role": "Parallel check on delivery status, age, and region"},
+    {"id": "customer_tenure_check", "label": "Tier Alignment", "role": "Parallel check on customer tier and policy window"},
+    {"id": "risk_aggregator", "label": "Risk Fan-In", "role": "Merge parallel verification findings"},
+    {"id": "action_guard", "label": "Action Guard", "role": "Evaluate financial, dual-control, and risk gates"},
+    {"id": "hitl_pause", "label": "HITL Gate 1", "role": "First LangGraph interrupt() approval pause"},
+    {"id": "second_hitl_pause", "label": "HITL Gate 2", "role": "Second 4-Eyes Finance Controller interrupt()"},
+    {"id": "execute", "label": "Execute", "role": "Verify receipt(s) and record ledger adjustment"},
+    {"id": "reject_case", "label": "Reject", "role": "Record policy-cited denial"},
+    {"id": "escalation_fallback", "label": "Loop Guard", "role": f"Circuit breaker at {MAX_GRAPH_STEPS} steps"},
+    {"id": "respond", "label": "Respond", "role": "Compile grounded resolution summary"},
+]
+
+GRAPH_EDGES: list[dict[str, str]] = [
+    {"from": "START", "to": "supervisor", "label": "intake"},
+    {"from": "supervisor", "to": "triage", "label": "plan"},
+    {"from": "supervisor", "to": "escalation_fallback", "label": f"steps >= {MAX_GRAPH_STEPS}"},
+    {"from": "triage", "to": "policy_rag", "label": "clauses"},
+    {"from": "policy_rag", "to": "tool_lookup", "label": "order"},
+    {"from": "tool_lookup", "to": "fraud_velocity_check", "label": "Send()"},
+    {"from": "tool_lookup", "to": "carrier_claim_check", "label": "Send()"},
+    {"from": "tool_lookup", "to": "customer_tenure_check", "label": "Send()"},
+    {"from": "tool_lookup", "to": "action_guard", "label": "info fast-path"},
+    {"from": "fraud_velocity_check", "to": "risk_aggregator", "label": "fan-in"},
+    {"from": "carrier_claim_check", "to": "risk_aggregator", "label": "fan-in"},
+    {"from": "customer_tenure_check", "to": "risk_aggregator", "label": "fan-in"},
+    {"from": "risk_aggregator", "to": "action_guard", "label": "verify"},
+    {"from": "action_guard", "to": "execute", "label": "auto ok"},
+    {"from": "action_guard", "to": "hitl_pause", "label": "interrupt()"},
+    {"from": "action_guard", "to": "respond", "label": "info only"},
+    {"from": "hitl_pause", "to": "second_hitl_pause", "label": "4-eyes"},
+    {"from": "hitl_pause", "to": "execute", "label": "single ok"},
+    {"from": "hitl_pause", "to": "reject_case", "label": "reject"},
+    {"from": "second_hitl_pause", "to": "execute", "label": "quorum ok"},
+    {"from": "second_hitl_pause", "to": "reject_case", "label": "reject"},
     {"from": "execute", "to": "respond", "label": "summary"},
     {"from": "reject_case", "to": "respond", "label": "denial"},
     {"from": "escalation_fallback", "to": "respond", "label": "fallback"},
@@ -116,6 +172,7 @@ def compute_graph_topology_version(
     return f"graph-v1-{digest}"
 
 
+V1_GRAPH_TOPOLOGY_VERSION = compute_graph_topology_version(V1_GRAPH_NODES, V1_GRAPH_EDGES)
 GRAPH_TOPOLOGY_VERSION = compute_graph_topology_version(GRAPH_NODES, GRAPH_EDGES)
 
 
@@ -150,14 +207,24 @@ class GraphOpsEngine:
         self.store = store
         self.settings = settings
         self.checkpointer = GraphOpsCheckpointSaver(store)
+        self.v1_graph = self._compile_v1_graph()
         self.graph = self._compile_graph()
-        self._graph_builders: dict[str, Any] = {GRAPH_TOPOLOGY_VERSION: self.graph}
+        self._graph_builders: dict[str, Any] = {
+            V1_GRAPH_TOPOLOGY_VERSION: self.v1_graph,
+            GRAPH_TOPOLOGY_VERSION: self.graph,
+        }
 
     def register_graph_version(self, version_id: str, compiled_graph: Any) -> None:
         """Register a compatible compiled graph builder for blue/green draining."""
         self._graph_builders[str(version_id)] = compiled_graph
 
+    def _compile_v1_graph(self):
+        return self._compile_topology(enable_v2=False)
+
     def _compile_graph(self):
+        return self._compile_topology(enable_v2=True)
+
+    def _compile_topology(self, *, enable_v2: bool = True):
         builder = StateGraph(AgentState)
 
         def supervisor_node(state: AgentState) -> dict[str, Any]:
@@ -275,6 +342,137 @@ class GraphOpsEngine:
                 "next_node": "action_guard",
             }
 
+        def route_after_lookup(state: AgentState) -> list[Send] | str:
+            intent = state.get("intent") or "refund"
+            requested = int(state.get("requested_amount_cents") or 0)
+            msg_text = str(state.get("user_message") or "")
+            if intent == "general_policy" and requested == 0 and not has_negative_amount(msg_text):
+                return "action_guard"
+            worker_payload: dict[str, Any] = {
+                "order_snapshot": state.get("order_snapshot"),
+                "requested_amount_cents": requested,
+                "customer_tier_override": state.get("customer_tier_override"),
+                "intent": intent,
+                "user_message": msg_text,
+            }
+            return [
+                Send("fraud_velocity_check", worker_payload),
+                Send("carrier_claim_check", worker_payload),
+                Send("customer_tenure_check", worker_payload),
+            ]
+
+        def fraud_velocity_check_node(state: AgentState) -> dict[str, Any]:
+            snap = state.get("order_snapshot")
+            order = OrderRecord(**snap) if isinstance(snap, dict) else None
+            requested = int(state.get("requested_amount_cents") or 0)
+            prior = order.prior_refunds_90d if order else 0
+            ratio = round((requested / order.total_cents), 2) if order and order.total_cents > 0 else 0.0
+            severity = "ok"
+            risk_delta = 0.0
+            summary = f"prior_refunds_90d={prior}, ratio={ratio:.2f}x"
+            if prior > 0:
+                severity = "warning"
+                risk_delta += 0.05
+            if order and requested > order.total_cents:
+                severity = "critical"
+                risk_delta += 0.08
+                summary += " (exceeds order total)"
+            return {
+                "parallel_findings": [
+                    {
+                        "branch": "fraud_velocity_check",
+                        "severity": severity,
+                        "risk_delta": round(risk_delta, 3),
+                        "summary": summary,
+                        "metrics": {"prior_refunds_90d": prior, "amount_ratio": ratio},
+                    }
+                ]
+            }
+
+        def carrier_claim_check_node(state: AgentState) -> dict[str, Any]:
+            snap = state.get("order_snapshot")
+            order = OrderRecord(**snap) if isinstance(snap, dict) else None
+            status = order.status if order else "unknown"
+            age_days = order.delivered_days_ago if order else 0
+            region = order.region if order else "UNKNOWN"
+            severity = "ok"
+            risk_delta = 0.0
+            if status in ("disputed", "refunded"):
+                severity = "critical"
+                risk_delta += 0.06
+            elif status in ("delayed", "in_transit"):
+                severity = "warning"
+                risk_delta += 0.03
+            return {
+                "parallel_findings": [
+                    {
+                        "branch": "carrier_claim_check",
+                        "severity": severity,
+                        "risk_delta": round(risk_delta, 3),
+                        "summary": f"status={status}, age={age_days}d, region={region}",
+                        "metrics": {"status": status, "delivered_days_ago": age_days, "region": region},
+                    }
+                ]
+            }
+
+        def customer_tenure_check_node(state: AgentState) -> dict[str, Any]:
+            snap = state.get("order_snapshot")
+            order = OrderRecord(**snap) if isinstance(snap, dict) else None
+            tier = state.get("customer_tier_override") or (order.customer_tier if order else "standard")
+            age_days = order.delivered_days_ago if order else 0
+            severity = "warning" if tier in ("vip", "enterprise") else "ok"
+            risk_delta = 0.02 if tier == "enterprise" else 0.0
+            return {
+                "parallel_findings": [
+                    {
+                        "branch": "customer_tenure_check",
+                        "severity": severity,
+                        "risk_delta": round(risk_delta, 3),
+                        "summary": f"tier={tier}, delivered_days_ago={age_days}",
+                        "metrics": {"effective_tier": tier, "delivered_days_ago": age_days},
+                    }
+                ]
+            }
+
+        def risk_aggregator_node(state: AgentState) -> dict[str, Any]:
+            findings = list(state.get("parallel_findings") or [])
+            visited = list(state.get("visited_nodes") or [])
+            for f in findings:
+                branch = str(f.get("branch") or "")
+                if branch and branch not in visited:
+                    visited.append(branch)
+            visited.append("risk_aggregator")
+            step_count = int(state.get("step_count") or 0) + 1
+            observations = list(state.get("tool_observations") or [])
+            existing_branches = {
+                str((obs.get("data") or {}).get("branch") or "")
+                for obs in observations
+                if isinstance(obs, dict) and obs.get("tool_name") == "parallel_risk_check"
+            }
+            for f in findings:
+                branch = str(f.get("branch") or "parallel")
+                if branch in existing_branches:
+                    continue
+                sev = str(f.get("severity") or "ok")
+                observations.append(
+                    ToolCallRecord(
+                        tool_name="parallel_risk_check",
+                        input_summary=f"branch={branch}",
+                        output_summary=str(f.get("summary") or ""),
+                        data=dict(f),
+                        status="warning" if sev in ("warning", "critical") else "ok",
+                    ).model_dump()
+                )
+            extra_risk = round(sum(float(f.get("risk_delta") or 0.0) for f in findings), 3)
+            return {
+                "step_count": step_count,
+                "visited_nodes": visited,
+                "last_node": "risk_aggregator",
+                "tool_observations": observations,
+                "risk_score": round(max(0.0, min(1.0, extra_risk)), 3),
+                "next_node": "action_guard",
+            }
+
         def action_guard_node(state: AgentState) -> dict[str, Any]:
             visited, step_count = _append_node(state, "action_guard")
             intent = state.get("intent") or "refund"
@@ -296,6 +494,7 @@ class GraphOpsEngine:
                 clauses=clauses,
                 prior_refunds_90d=order.prior_refunds_90d if order else 0,
             )
+            parallel_risk = float(state.get("risk_score") or 0.0)
             hitl_required, risk, reasons = evaluate_policy_guard(
                 intent=intent,
                 requested_amount_cents=requested,
@@ -307,6 +506,7 @@ class GraphOpsEngine:
                 policy_override_note=override_note,
                 negative_amount_detected=has_negative_amount(msg_text),
             )
+            risk = round(min(1.0, risk + parallel_risk), 3)
 
             if (
                 intent == "general_policy"
@@ -327,6 +527,8 @@ class GraphOpsEngine:
                 "required_authority_role": None,
                 "sla_due_at": None,
                 "escalation_target_team": None,
+                "dual_control_required": False,
+                "approval_stage": "none",
             }
             if hitl_required and next_node == "hitl_pause":
                 routing = resolve_pause_routing(
@@ -340,11 +542,22 @@ class GraphOpsEngine:
                     top_cosine_score=top_cosine,
                     negative_amount_detected=has_negative_amount(msg_text),
                 )
+                dual_req = (
+                    enable_v2
+                    and requires_dual_control(
+                        effective_tier=effective_tier,
+                        order_status=order.status if order else None,
+                        requested_amount_cents=requested,
+                        intent=intent,
+                    )
+                )
                 routing_fields = {
                     "assigned_team": routing["assigned_team"],
                     "required_authority_role": routing["required_authority_role"],
                     "sla_due_at": routing["sla_due_at"],
                     "escalation_target_team": routing["escalation_target_team"],
+                    "dual_control_required": dual_req,
+                    "approval_stage": "awaiting_first",
                 }
 
             return {
@@ -393,6 +606,8 @@ class GraphOpsEngine:
                 "required_authority_role": state.get("required_authority_role"),
                 "sla_due_at": state.get("sla_due_at"),
                 "escalation_target_team": state.get("escalation_target_team"),
+                "dual_control_required": bool(state.get("dual_control_required")),
+                "approval_stage": "awaiting_first",
             }
 
             # Real LangGraph interrupt() suspends graph execution and persists checkpoint
@@ -438,8 +653,23 @@ class GraphOpsEngine:
                     authority_policy_version=str(authority_policy_version)
                     if authority_policy_version
                     else None,
+                    stage="stage_1",
                 )
                 observations.append(receipt_rec.model_dump())
+
+            dual_req = bool(enable_v2 and state.get("dual_control_required"))
+            if decision == "rejected":
+                next_node = "reject_case"
+                next_stage = "rejected"
+                next_outcome: str | None = "rejected"
+            elif dual_req:
+                next_node = "second_hitl_pause"
+                next_stage = "awaiting_second"
+                next_outcome = "awaiting_second_signoff"
+            else:
+                next_node = "execute"
+                next_stage = "quorum_met"
+                next_outcome = decision
 
             return {
                 "step_count": step_count,
@@ -456,6 +686,12 @@ class GraphOpsEngine:
                 "hitl_delegated_by": str(delegated_by)[:80] if delegated_by else None,
                 "hitl_resumed_at": resumed_at,
                 "hitl_approval_payload_hash": receipt_digest,
+                "first_approver_actor_id": resolved_actor_id if decision in ("approved", "modified") else None,
+                "first_approver_role": authority_role if decision in ("approved", "modified") else None,
+                "first_approved_amount_cents": approved if decision in ("approved", "modified") else None,
+                "first_approved_at": resumed_at if decision in ("approved", "modified") else None,
+                "first_approval_receipt_hash": receipt_digest if decision in ("approved", "modified") else None,
+                "approval_stage": next_stage,
                 "authority_policy_version": str(authority_policy_version)
                 if authority_policy_version
                 else None,
@@ -469,11 +705,141 @@ class GraphOpsEngine:
                 "hitl_consumed_jti": str(consumed_jti)[:80] if consumed_jti else None,
                 "tool_observations": observations,
                 "approved_amount_cents": approved,
+                "next_node": next_node,
+                "outcome": next_outcome,
+            }
+
+        def second_hitl_pause_node(state: AgentState) -> dict[str, Any]:
+            visited, step_count = _append_node(state, "second_hitl_pause")
+            first_amt = int(
+                state.get("first_approved_amount_cents")
+                if state.get("first_approved_amount_cents") is not None
+                else state.get("approved_amount_cents") or 0
+            )
+            payload = {
+                "thread_id": state.get("thread_id"),
+                "order_id": state.get("order_id"),
+                "intent": state.get("intent"),
+                "requested_amount_cents": first_amt,
+                "requested_amount_formatted": format_cents(first_amt),
+                "auto_limit_cents": AUTO_APPROVAL_LIMIT_CENTS,
+                "risk_score": float(state.get("risk_score") or 0.0),
+                "reasons": list(state.get("risk_reasons") or [])
+                + ["Dual Control (4-Eyes Quorum): distinct Finance Controller sign-off required."],
+                "summary": (
+                    f"Second sign-off required for {format_cents(first_amt)} "
+                    f"(stage-1 approved by {state.get('first_approver_actor_id')})."
+                ),
+                "cited_policies": [
+                    c.get("policy_code") for c in (state.get("retrieved_clauses") or [])[:3]
+                ],
+                "order_snapshot": state.get("order_snapshot"),
+                "order_state_hash": state.get("order_state_hash"),
+                "graph_version": state.get("graph_version"),
+                "assigned_team": "finance_approvals",
+                "required_authority_role": "finance_controller",
+                "sla_due_at": state.get("sla_due_at"),
+                "escalation_target_team": "finance_exec",
+                "dual_control_required": True,
+                "approval_stage": "awaiting_second",
+                "first_approver_actor_id": state.get("first_approver_actor_id"),
+                "first_approver_role": state.get("first_approver_role"),
+                "first_approved_amount_cents": first_amt,
+                "first_approved_at": state.get("first_approved_at"),
+                "first_approval_receipt_hash": state.get("first_approval_receipt_hash"),
+            }
+
+            resume_val = interrupt(payload)
+            decision_data = resume_val if isinstance(resume_val, dict) else {"decision": "rejected"}
+            decision: HitlDecisionType = str(decision_data.get("decision") or "rejected")  # type: ignore[assignment]
+            if decision not in ("approved", "rejected", "modified"):
+                decision = "rejected"
+            reviewer = str(decision_data.get("reviewer_name") or "Finance Controller")[:80]
+            note = str(decision_data.get("reviewer_note") or "")[:500]
+            actor_type = decision_data.get("actor_type") or "human_user"
+            actor_id = decision_data.get("actor_id")
+            authority_role = decision_data.get("authority_role")
+            source_system = str(decision_data.get("source_system") or "studio_ui")[:40]
+            auth_method = decision_data.get("auth_method") or "legacy_unverified"
+            delegated_by = decision_data.get("delegated_by")
+            resumed_at = str(decision_data.get("resumed_at") or datetime.now(UTC).isoformat())
+            authority_policy_version = decision_data.get("authority_policy_version")
+            role_cap_cents = decision_data.get("role_cap_cents")
+            policy_eval_snapshot = decision_data.get("policy_eval_snapshot")
+            resumed_via_graph_version = decision_data.get("resumed_via_graph_version")
+            consumed_jti = decision_data.get("consumed_jti")
+
+            final_amount = first_amt
+            if decision == "modified":
+                mod = decision_data.get("modified_amount_cents")
+                final_amount = max(0, min(int(mod if mod is not None else first_amt), first_amt))
+            elif decision == "rejected":
+                final_amount = 0
+
+            observations = list(state.get("tool_observations") or [])
+            stage2_digest: str | None = None
+            resolved_actor_id = str(actor_id)[:80] if actor_id else reviewer
+            first_hash = str(state.get("first_approval_receipt_hash") or "") or None
+            if decision in ("approved", "modified"):
+                receipt_rec, stage2_digest = build_approval_receipt_record(
+                    thread_id=str(state.get("thread_id") or ""),
+                    order_id=state.get("order_id"),
+                    approved_amount_cents=final_amount,
+                    order_state_hash=state.get("order_state_hash"),
+                    decision=decision,
+                    actor_id=resolved_actor_id,
+                    authority_policy_version=str(authority_policy_version)
+                    if authority_policy_version
+                    else None,
+                    first_approval_receipt_hash=first_hash,
+                    stage="stage_2",
+                )
+                observations.append(receipt_rec.model_dump())
+
+            return {
+                "step_count": step_count,
+                "visited_nodes": visited,
+                "last_node": "second_hitl_pause",
+                "hitl_decision": decision,
+                "hitl_reviewer": reviewer,
+                "hitl_note": note,
+                "hitl_actor_type": actor_type,
+                "hitl_actor_id": str(actor_id)[:80] if actor_id else None,
+                "hitl_authority_role": authority_role,
+                "hitl_source_system": source_system,
+                "hitl_auth_method": auth_method,
+                "hitl_delegated_by": str(delegated_by)[:80] if delegated_by else None,
+                "hitl_resumed_at": resumed_at,
+                "hitl_approval_payload_hash": stage2_digest,
+                "second_approver_actor_id": resolved_actor_id if decision in ("approved", "modified") else None,
+                "second_approver_role": authority_role if decision in ("approved", "modified") else None,
+                "second_approved_at": resumed_at if decision in ("approved", "modified") else None,
+                "approval_stage": "rejected" if decision == "rejected" else "quorum_met",
+                "authority_policy_version": str(authority_policy_version)
+                if authority_policy_version
+                else None,
+                "hitl_role_cap_cents": int(role_cap_cents) if role_cap_cents is not None else None,
+                "hitl_policy_eval_snapshot": dict(policy_eval_snapshot)
+                if isinstance(policy_eval_snapshot, dict)
+                else None,
+                "resumed_via_graph_version": str(resumed_via_graph_version)
+                if resumed_via_graph_version
+                else None,
+                "hitl_consumed_jti": str(consumed_jti)[:80] if consumed_jti else None,
+                "tool_observations": observations,
+                "approved_amount_cents": final_amount,
                 "next_node": "reject_case" if decision == "rejected" else "execute",
                 "outcome": decision,
             }
 
         def route_after_hitl(state: AgentState) -> str:
+            if state.get("hitl_decision") == "rejected":
+                return "reject_case"
+            if enable_v2 and state.get("next_node") == "second_hitl_pause":
+                return "second_hitl_pause"
+            return "execute"
+
+        def route_after_second_hitl(state: AgentState) -> str:
             return "reject_case" if state.get("hitl_decision") == "rejected" else "execute"
 
         def execute_node(state: AgentState) -> dict[str, Any]:
@@ -493,6 +859,65 @@ class GraphOpsEngine:
             if mode in ("approved", "modified") or hitl_decision is not None:
                 if hitl_decision not in ("approved", "modified"):
                     fail_reason = f"Invalid HITL decision '{hitl_decision}' reached execute_node."
+                elif bool(state.get("dual_control_required")):
+                    first_actor = str(state.get("first_approver_actor_id") or "").strip().lower()
+                    second_actor = str(state.get("second_approver_actor_id") or "").strip().lower()
+                    first_hash = str(state.get("first_approval_receipt_hash") or "")
+                    stage_ok = state.get("approval_stage") == "quorum_met"
+                    distinct_ok = bool(first_actor) and bool(second_actor) and first_actor != second_actor
+                    first_receipt_ok = bool(first_hash) and any(
+                        isinstance(obs, dict)
+                        and obs.get("tool_name") == "record_hitl_approval_receipt"
+                        and obs.get("status") == "ok"
+                        and isinstance(obs.get("data"), dict)
+                        and hmac.compare_digest(
+                            str(obs["data"].get("payload_digest") or ""),
+                            first_hash,
+                        )
+                        for obs in observations
+                    )
+                    expected_digest = compute_approval_payload_hash(
+                        thread_id=str(state.get("thread_id") or ""),
+                        order_id=state.get("order_id"),
+                        approved_amount_cents=amount,
+                        order_state_hash=state.get("order_state_hash"),
+                        decision=hitl_decision,
+                        actor_id=state.get("hitl_actor_id") or state.get("hitl_reviewer"),
+                        authority_policy_version=state.get("authority_policy_version"),
+                        first_approval_receipt_hash=first_hash or None,
+                    )
+                    state_digest = str(state.get("hitl_approval_payload_hash") or "")
+                    state_digest_ok = bool(state_digest) and hmac.compare_digest(
+                        state_digest, expected_digest
+                    )
+                    second_receipt_ok = any(
+                        isinstance(obs, dict)
+                        and obs.get("tool_name") == "record_hitl_approval_receipt"
+                        and obs.get("status") == "ok"
+                        and isinstance(obs.get("data"), dict)
+                        and hmac.compare_digest(
+                            str(obs["data"].get("payload_digest") or ""),
+                            expected_digest,
+                        )
+                        for obs in observations
+                    )
+                    first_cap = state.get("first_approved_amount_cents")
+                    cap_ok = first_cap is None or amount <= int(first_cap)
+                    if (
+                        stage_ok
+                        and distinct_ok
+                        and cap_ok
+                        and first_receipt_ok
+                        and state_digest_ok
+                        and second_receipt_ok
+                    ):
+                        verified = True
+                    else:
+                        fail_reason = (
+                            "Dual-control quorum verification failed (missing/tampered stage-1 "
+                            "or stage-2 receipt, incomplete quorum, stage-1 cap exceeded, "
+                            "or duplicate approver)."
+                        )
                 else:
                     expected_digest = compute_approval_payload_hash(
                         thread_id=str(state.get("thread_id") or ""),
@@ -660,17 +1085,60 @@ class GraphOpsEngine:
         )
         builder.add_edge("triage", "policy_rag")
         builder.add_edge("policy_rag", "tool_lookup")
-        builder.add_edge("tool_lookup", "action_guard")
-        builder.add_conditional_edges(
-            "action_guard",
-            route_after_guard,
-            {"execute": "execute", "hitl_pause": "hitl_pause", "respond": "respond"},
-        )
-        builder.add_conditional_edges(
-            "hitl_pause",
-            route_after_hitl,
-            {"execute": "execute", "reject_case": "reject_case"},
-        )
+
+        if enable_v2:
+            builder.add_node("fraud_velocity_check", fraud_velocity_check_node)
+            builder.add_node("carrier_claim_check", carrier_claim_check_node)
+            builder.add_node("customer_tenure_check", customer_tenure_check_node)
+            builder.add_node("risk_aggregator", risk_aggregator_node)
+            builder.add_node("second_hitl_pause", second_hitl_pause_node)
+
+            builder.add_conditional_edges(
+                "tool_lookup",
+                route_after_lookup,
+                [
+                    "fraud_velocity_check",
+                    "carrier_claim_check",
+                    "customer_tenure_check",
+                    "action_guard",
+                ],
+            )
+            builder.add_edge("fraud_velocity_check", "risk_aggregator")
+            builder.add_edge("carrier_claim_check", "risk_aggregator")
+            builder.add_edge("customer_tenure_check", "risk_aggregator")
+            builder.add_edge("risk_aggregator", "action_guard")
+            builder.add_conditional_edges(
+                "action_guard",
+                route_after_guard,
+                {"execute": "execute", "hitl_pause": "hitl_pause", "respond": "respond"},
+            )
+            builder.add_conditional_edges(
+                "hitl_pause",
+                route_after_hitl,
+                {
+                    "execute": "execute",
+                    "second_hitl_pause": "second_hitl_pause",
+                    "reject_case": "reject_case",
+                },
+            )
+            builder.add_conditional_edges(
+                "second_hitl_pause",
+                route_after_second_hitl,
+                {"execute": "execute", "reject_case": "reject_case"},
+            )
+        else:
+            builder.add_edge("tool_lookup", "action_guard")
+            builder.add_conditional_edges(
+                "action_guard",
+                route_after_guard,
+                {"execute": "execute", "hitl_pause": "hitl_pause", "respond": "respond"},
+            )
+            builder.add_conditional_edges(
+                "hitl_pause",
+                route_after_hitl,
+                {"execute": "execute", "reject_case": "reject_case"},
+            )
+
         builder.add_edge("execute", "respond")
         builder.add_edge("reject_case", "respond")
         builder.add_edge("escalation_fallback", "respond")
@@ -715,7 +1183,14 @@ class GraphOpsEngine:
             status = status_override
         elif pending_interrupt is not None:
             status = "interrupted"
-            current_node = "hitl_pause"
+            if (
+                isinstance(pending_interrupt, dict)
+                and pending_interrupt.get("approval_stage") == "awaiting_second"
+            ):
+                current_node = "second_hitl_pause"
+                outcome = "awaiting_second_signoff"
+            else:
+                current_node = "hitl_pause"
         elif final_response:
             status = "completed"
         else:
@@ -728,6 +1203,7 @@ class GraphOpsEngine:
             status=status,  # type: ignore[arg-type]
             outcome=outcome,
             current_node=current_node,
+            current_checkpoint_id=str(rows[-1]["checkpoint_id"]) if rows else None,
             step_count=step_count,
             parent_thread_id=parent_thread_id,
             parent_checkpoint_id=parent_checkpoint_id,
@@ -770,6 +1246,65 @@ class GraphOpsEngine:
         )
         return last
 
+    def _dispatch_webhook(
+        self,
+        workspace_id: str,
+        thread_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> None:
+        if not self.settings.webhook_url:
+            return
+        ok, detail = send_escalation_webhook(
+            self.settings.webhook_url,
+            self.settings.webhook_hmac_secret,
+            payload,
+        )
+        self.store.record_webhook_delivery(
+            workspace_id=workspace_id,
+            thread_id=thread_id,
+            event_type=event_type,
+            target_url_redacted=redact_webhook_url(self.settings.webhook_url),
+            payload_json=payload,
+            status="delivered" if ok else "failed",
+            attempts=1,
+            http_status=parse_http_status(detail),
+            last_error=None if ok else detail,
+        )
+
+    def retry_webhook_delivery(
+        self,
+        workspace_id: str,
+        delivery_id: str,
+    ) -> dict[str, Any]:
+        """Retry a persisted outbound webhook delivery with anti-SSRF validation."""
+        self.store.ensure_workspace(workspace_id)
+        existing = self.store.get_webhook_delivery(workspace_id, delivery_id)
+        if not existing:
+            raise LookupError("Webhook delivery not found.")
+        if not self.settings.webhook_url:
+            raise ValueError("Outbound webhook URL is not configured (GRAPHOPS_WEBHOOK_URL).")
+        url_ok, url_err = validate_webhook_url(self.settings.webhook_url)
+        if not url_ok:
+            raise ValueError(url_err or "Webhook URL failed anti-SSRF validation.")
+        ok, detail = send_escalation_webhook(
+            self.settings.webhook_url,
+            self.settings.webhook_hmac_secret,
+            dict(existing.get("payload_json") or {}),
+        )
+        return self.store.record_webhook_delivery(
+            workspace_id=workspace_id,
+            thread_id=str(existing["thread_id"]),
+            event_type=str(existing["event_type"]),
+            target_url_redacted=redact_webhook_url(self.settings.webhook_url),
+            payload_json=dict(existing.get("payload_json") or {}),
+            status="delivered" if ok else "failed",
+            attempts=int(existing.get("attempts") or 1) + 1,
+            http_status=parse_http_status(detail),
+            last_error=None if ok else detail,
+            delivery_id=delivery_id,
+        )
+
     def _stream_graph_execution(
         self,
         workspace_id: str,
@@ -793,14 +1328,20 @@ class GraphOpsEngine:
             elapsed_ms = max(1, int((time.perf_counter() - t_node) * 1000))
             if "__interrupt__" in update:
                 raw_list = update["__interrupt__"]
+                interrupt_node = "hitl_pause"
                 if raw_list:
                     pending_interrupt = _extract_interrupt_dict(raw_list[0])
-                    if self.settings.webhook_url:
-                        send_escalation_webhook(
-                            self.settings.webhook_url,
-                            self.settings.webhook_hmac_secret,
-                            {"event": "graphops.hitl_interrupt", "payload": pending_interrupt},
-                        )
+                    is_stage2 = pending_interrupt.get("approval_stage") == "awaiting_second"
+                    interrupt_node = "second_hitl_pause" if is_stage2 else "hitl_pause"
+                    event_name = (
+                        "second_signoff_required" if is_stage2 else "graphops.hitl_interrupt"
+                    )
+                    self._dispatch_webhook(
+                        workspace_id=workspace_id,
+                        thread_id=thread_id,
+                        event_type="second_signoff_required" if is_stage2 else "hitl_paused",
+                        payload={"event": event_name, "payload": pending_interrupt},
+                    )
                 last_cp = self._stamp_last_checkpoint(
                     workspace_id,
                     thread_id,
@@ -812,7 +1353,7 @@ class GraphOpsEngine:
                     "event": "interrupt",
                     "data": {
                         "thread_id": thread_id,
-                        "node": "hitl_pause",
+                        "node": interrupt_node,
                         "checkpoint_id": last_cp["checkpoint_id"] if last_cp else None,
                         "duration_ms": elapsed_ms,
                         "interrupt": pending_interrupt,
@@ -857,7 +1398,7 @@ class GraphOpsEngine:
                             "clauses": delta["retrieved_clauses"],
                         },
                     }
-                if node_name in ("tool_lookup", "execute", "reject_case") and delta.get("tool_observations"):
+                if node_name in ("tool_lookup", "risk_aggregator", "execute", "reject_case") and delta.get("tool_observations"):
                     yield {
                         "event": "tool_result",
                         "data": {
@@ -978,7 +1519,11 @@ class GraphOpsEngine:
         if expected_checkpoint_id and head_cp["checkpoint_id"] != expected_checkpoint_id:
             raise RuntimeError("Checkpoint mismatch: thread head has already advanced.")
 
-        state_json = upcast_checkpoint_state(head_cp.get("state_json") or {})
+        state_json = hydrate_state_blobs(
+            self.store,
+            workspace_id,
+            upcast_checkpoint_state(head_cp.get("state_json") or {}),
+        )
         paused_graph_version = state_json.get("graph_version")
         if not paused_graph_version or paused_graph_version == GRAPH_TOPOLOGY_VERSION:
             target_graph = self.graph
@@ -1015,6 +1560,30 @@ class GraphOpsEngine:
                 raise RuntimeError(
                     f"Order {order_id} changed while paused (live state drift detected). "
                     "Fork from tool_lookup to re-triage or reject this claim."
+                )
+
+        # Stage-2 4-Eyes Quorum guards (when paused at second_hitl_pause)
+        is_stage2 = state_json.get("approval_stage") == "awaiting_second" or (
+            isinstance(head_cp.get("pending_interrupt"), dict)
+            and head_cp["pending_interrupt"].get("approval_stage") == "awaiting_second"
+        )
+        if is_stage2:
+            if authority_role != "finance_controller":
+                raise PermissionError(
+                    "Dual control stage 2 requires 'finance_controller' authority."
+                )
+            caller_actor = (actor_id or reviewer_name).strip().lower()
+            first_actor = str(state_json.get("first_approver_actor_id") or "").strip().lower()
+            if caller_actor and first_actor and caller_actor == first_actor:
+                raise PermissionError("Dual control requires two distinct approvers.")
+            stage1_cap = int(
+                state_json.get("first_approved_amount_cents")
+                if state_json.get("first_approved_amount_cents") is not None
+                else requested
+            )
+            if decision == "modified" and modified_amount_cents is not None and modified_amount_cents > stage1_cap:
+                raise ValueError(
+                    f"Second approver cannot raise payout above stage-1 approved cap ({format_cents(stage1_cap)})."
                 )
 
         # Pre-check authority before transitioning status or resuming the checkpoint
@@ -1055,9 +1624,14 @@ class GraphOpsEngine:
             assigned_team=state_json.get("assigned_team"),
         )
 
-        # Mark thread running before invoking Command(resume=...) to reduce double-resume race window
-        running_thread = thread.model_copy(update={"status": "running"})
-        self.store.upsert_thread(workspace_id, running_thread)
+        # Atomic Compare-And-Swap claim before invoking Command(resume=...)
+        claimed, conflict_reason = self.store.claim_thread_for_resume(
+            workspace_id,
+            thread_id,
+            expected_checkpoint_id=expected_checkpoint_id or str(head_cp["checkpoint_id"]),
+        )
+        if not claimed:
+            raise RuntimeError(conflict_reason or "Thread could not be claimed for resume.")
 
         yield {
             "event": "thread_resuming",
@@ -1178,7 +1752,11 @@ class GraphOpsEngine:
                 checkpoint_b64=str(row["checkpoint_b64"]),
                 metadata_type=str(row["metadata_type"]),
                 metadata_b64=str(row["metadata_b64"]),
-                state_json=upcast_checkpoint_state(row.get("state_json") or {}),
+                state_json=hydrate_state_blobs(
+                    self.store,
+                    workspace_id,
+                    upcast_checkpoint_state(row.get("state_json") or {}),
+                ),
                 pending_interrupt=None,
                 duration_ms=int(row.get("duration_ms") or 0),
             )
@@ -1199,13 +1777,18 @@ class GraphOpsEngine:
                 )
 
         # Pick the safe upstream node so downstream policy/lookup/guard nodes re-evaluate patched fields
-        target_state = upcast_checkpoint_state(target_row.get("state_json") or {})
+        target_state = hydrate_state_blobs(
+            self.store,
+            workspace_id,
+            upcast_checkpoint_state(target_row.get("state_json") or {}),
+        )
         execution_tool_names = {
             "issue_ledger_adjustment",
             "reverse_ledger_adjustment",
             "record_claim_denial",
             "record_hitl_approval_receipt",
             "verify_approval_receipt",
+            "parallel_risk_check",
         }
         update_values: dict[str, Any] = {
             "schema_version": CURRENT_SCHEMA_VERSION,
@@ -1214,6 +1797,20 @@ class GraphOpsEngine:
             "workspace_id": workspace_id,
             "approved_amount_cents": 0,
             "effective_auto_limit_cents": None,
+            "parallel_findings": {"__replace__": []},
+            "dual_control_required": False,
+            "approval_stage": "none",
+            "first_approver_actor_id": None,
+            "first_approver_role": None,
+            "first_approved_amount_cents": None,
+            "first_approved_at": None,
+            "first_approval_receipt_hash": None,
+            "second_approver_actor_id": None,
+            "second_approver_role": None,
+            "second_approved_at": None,
+            "compacted_at": None,
+            "compacted_removed_count": None,
+            "compacted_reclaimed_bytes": None,
             "hitl_decision": None,
             "hitl_reviewer": None,
             "hitl_note": None,
@@ -1312,7 +1909,11 @@ class GraphOpsEngine:
         views: list[CheckpointView] = []
         prev_state: dict[str, Any] | None = None
         for r in rows:
-            curr_state = upcast_checkpoint_state(r.get("state_json") or {})
+            curr_state = hydrate_state_blobs(
+                self.store,
+                workspace_id,
+                upcast_checkpoint_state(r.get("state_json") or {}),
+            )
             deltas = compute_state_deltas(prev_state, curr_state)
             views.append(
                 CheckpointView(
@@ -1439,20 +2040,20 @@ class GraphOpsEngine:
                 continue
 
             now_iso = datetime.now(UTC).isoformat()
-            if self.settings.webhook_url:
-                send_escalation_webhook(
-                    self.settings.webhook_url,
-                    self.settings.webhook_hmac_secret,
-                    {
-                        "event": "sla_breached",
-                        "thread_id": t.thread_id,
-                        "assigned_team": state_json.get("assigned_team"),
-                        "required_authority_role": state_json.get("required_authority_role"),
-                        "escalation_target_team": state_json.get("escalation_target_team"),
-                        "sla_due_at": sla_due_at,
-                        "escalated_at": now_iso,
-                    },
-                )
+            self._dispatch_webhook(
+                workspace_id=workspace_id,
+                thread_id=t.thread_id,
+                event_type="sla_breached",
+                payload={
+                    "event": "sla_breached",
+                    "thread_id": t.thread_id,
+                    "assigned_team": state_json.get("assigned_team"),
+                    "required_authority_role": state_json.get("required_authority_role"),
+                    "escalation_target_team": state_json.get("escalation_target_team"),
+                    "sla_due_at": sla_due_at,
+                    "escalated_at": now_iso,
+                },
+            )
             updated_state = dict(state_json)
             updated_state["sla_escalated_at"] = now_iso
             self.store.put_checkpoint(
@@ -1891,6 +2492,121 @@ class GraphOpsEngine:
             **issued,
             "demo_mode": is_demo,
             "endpoint": f"/api/threads/{thread_id}/resume/token",
+        }
+
+    def compact_thread(self, workspace_id: str, thread_id: str) -> dict[str, Any]:
+        """Prune redundant intermediate checkpoints and deduplicate large fields into state_blobs."""
+        self.store.ensure_workspace(workspace_id)
+        thread = self.store.get_thread(workspace_id, thread_id)
+        if not thread:
+            raise LookupError("Thread not found.")
+        if thread.status != "completed":
+            raise RuntimeError(
+                f"Only completed threads can be compacted (current status: '{thread.status}')."
+            )
+        rows = self.store.list_checkpoints(workspace_id, thread_id, "", limit=200)
+        if not rows:
+            raise RuntimeError("Thread has no checkpoints to compact.")
+
+        boundary_nodes = {
+            "supervisor",
+            "tool_lookup",
+            "risk_aggregator",
+            "hitl_pause",
+            "second_hitl_pause",
+            "execute",
+            "reject_case",
+            "compensate",
+            "respond",
+        }
+        blob_fields = ("retrieved_clauses", "order_snapshot", "parallel_findings")
+        removed = 0
+        reclaimed_bytes = 0
+        kept_rows: list[dict[str, Any]] = []
+        last_idx = len(rows) - 1
+
+        for idx, row in enumerate(rows):
+            node = str(row.get("node_name") or "")
+            is_boundary = idx == 0 or idx == last_idx or node in boundary_nodes
+            raw_state_json = json.dumps(row.get("state_json") or {}, default=str)
+            if not is_boundary:
+                if self.store.delete_checkpoint(
+                    workspace_id,
+                    thread_id,
+                    str(row.get("checkpoint_ns") or ""),
+                    str(row["checkpoint_id"]),
+                ):
+                    removed += 1
+                    reclaimed_bytes += len(raw_state_json.encode("utf-8"))
+                continue
+            kept_rows.append(row)
+
+        # Deduplicate repeated large state objects on non-head kept checkpoints
+        for row in kept_rows[:-1]:
+            state_obj = dict(row.get("state_json") or {})
+            before_size = len(json.dumps(state_obj, default=str).encode("utf-8"))
+            changed = False
+            for field_name in blob_fields:
+                val = state_obj.get(field_name)
+                if val is None or (isinstance(val, dict) and "$blob_ref" in val):
+                    continue
+                canonical = json.dumps(val, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+                if len(canonical) < 64:
+                    continue
+                bhash = hashlib.sha256(canonical).hexdigest()
+                self.store.put_state_blob(workspace_id, bhash, val)
+                state_obj[field_name] = {"$blob_ref": bhash}
+                changed = True
+            if changed:
+                after_size = len(json.dumps(state_obj, default=str).encode("utf-8"))
+                reclaimed_bytes += max(0, before_size - after_size)
+                self.store.put_checkpoint(
+                    workspace_id=workspace_id,
+                    thread_id=thread_id,
+                    checkpoint_ns=str(row.get("checkpoint_ns") or ""),
+                    checkpoint_id=str(row["checkpoint_id"]),
+                    parent_checkpoint_id=row.get("parent_checkpoint_id"),
+                    node_name=str(row["node_name"]),
+                    step_index=int(row["step_index"]),
+                    checkpoint_type=str(row["checkpoint_type"]),
+                    checkpoint_b64=str(row["checkpoint_b64"]),
+                    metadata_type=str(row["metadata_type"]),
+                    metadata_b64=str(row["metadata_b64"]),
+                    state_json=state_obj,
+                    pending_interrupt=row.get("pending_interrupt"),
+                    duration_ms=int(row.get("duration_ms") or 0),
+                )
+
+        # Record compaction stats on head checkpoint
+        head = kept_rows[-1]
+        head_state = dict(head.get("state_json") or {})
+        now_iso = datetime.now(UTC).isoformat()
+        head_state["compacted_at"] = now_iso
+        head_state["compacted_removed_count"] = int(head_state.get("compacted_removed_count") or 0) + removed
+        head_state["compacted_reclaimed_bytes"] = int(head_state.get("compacted_reclaimed_bytes") or 0) + reclaimed_bytes
+        self.store.put_checkpoint(
+            workspace_id=workspace_id,
+            thread_id=thread_id,
+            checkpoint_ns=str(head.get("checkpoint_ns") or ""),
+            checkpoint_id=str(head["checkpoint_id"]),
+            parent_checkpoint_id=head.get("parent_checkpoint_id"),
+            node_name=str(head["node_name"]),
+            step_index=int(head["step_index"]),
+            checkpoint_type=str(head["checkpoint_type"]),
+            checkpoint_b64=str(head["checkpoint_b64"]),
+            metadata_type=str(head["metadata_type"]),
+            metadata_b64=str(head["metadata_b64"]),
+            state_json=head_state,
+            pending_interrupt=head.get("pending_interrupt"),
+            duration_ms=int(head.get("duration_ms") or 0),
+        )
+        return {
+            "thread_id": thread_id,
+            "compacted_at": now_iso,
+            "kept_checkpoints": len(kept_rows),
+            "removed_checkpoints": removed,
+            "reclaimed_bytes": reclaimed_bytes,
+            "detail": self.get_thread_detail(workspace_id, thread_id),
         }
 
     def resume_with_scoped_token(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 from collections.abc import Iterator
@@ -16,10 +17,13 @@ from pydantic import ValidationError
 from graphops.authority import (
     AUTHORITY_POLICY_VERSION,
     CURRENT_SCHEMA_VERSION,
+    build_signed_audit_bundle,
     verify_keyring_hmac,
+    verify_oidc_hs256_jwt,
 )
 from graphops.config import (
     AUTO_APPROVAL_LIMIT_CENTS,
+    DUAL_CONTROL_THRESHOLD_CENTS,
     EMBEDDING_MODEL_ID,
     MAX_GRAPH_STEPS,
     POLICY_CODE_RE,
@@ -32,6 +36,7 @@ from graphops.graph import (
     GRAPH_EDGES,
     GRAPH_NODES,
     GRAPH_TOPOLOGY_VERSION,
+    V1_GRAPH_TOPOLOGY_VERSION,
     GraphOpsEngine,
     TokenAuthError,
     format_sse_event,
@@ -69,6 +74,8 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=[
         "Content-Type",
+        "Authorization",
+        "Idempotency-Key",
         "X-Workspace-Id",
         "X-GraphOps-Key-Id",
         "X-GraphOps-Timestamp",
@@ -113,6 +120,69 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "127.0.0.1"
 
 
+def _resolve_oidc_claims(authorization: str | None) -> dict[str, Any] | None:
+    if settings.auth_mode != "oidc_hs256":
+        return None
+    bearer_token: str | None = None
+    if authorization and authorization.lower().startswith("bearer "):
+        bearer_token = authorization[7:].strip()
+    ok, status_code, claims, err = verify_oidc_hs256_jwt(
+        bearer_token,
+        secret=settings.jwt_secret,
+        issuer=settings.jwt_issuer,
+        audience=settings.jwt_audience,
+    )
+    if not ok or not claims:
+        raise HTTPException(
+            status_code=status_code,
+            detail=err or "Invalid or missing Bearer JWT.",
+        )
+    return claims
+
+
+def _hash_idempotency_payload(thread_id: str, payload: Any) -> str:
+    canonical = json.dumps(
+        {"thread_id": thread_id, "payload": payload},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _check_idempotency(
+    ws: str,
+    scope: str,
+    idem_key: str | None,
+    req_hash: str,
+) -> dict[str, Any] | None:
+    key = (idem_key or "").strip()
+    if not key:
+        return None
+    existing = store.get_idempotency(ws, scope, key[:128])
+    if not existing:
+        return None
+    if existing["request_hash"] != req_hash:
+        raise HTTPException(
+            status_code=409,
+            detail="Idempotency-Key was already used with a different request payload.",
+        )
+    return dict(existing["response_json"])
+
+
+def _save_idempotency(
+    ws: str,
+    scope: str,
+    idem_key: str | None,
+    req_hash: str,
+    response_json: dict[str, Any],
+) -> None:
+    key = (idem_key or "").strip()
+    if not key:
+        return
+    store.save_idempotency(ws, scope, key[:128], req_hash, 200, response_json)
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     return {
@@ -126,7 +196,11 @@ def health() -> dict[str, Any]:
         "rrf_k": RRF_K,
         "schema_version": CURRENT_SCHEMA_VERSION,
         "graph_topology_version": GRAPH_TOPOLOGY_VERSION,
+        "v1_graph_topology_version": V1_GRAPH_TOPOLOGY_VERSION,
         "authority_policy_version": AUTHORITY_POLICY_VERSION,
+        "dual_control_threshold_cents": DUAL_CONTROL_THRESHOLD_CENTS,
+        "auth_mode": settings.auth_mode,
+        "oidc_configured": bool(settings.auth_mode == "oidc_hs256" and settings.jwt_secret),
         "require_resume_auth": settings.require_resume_auth,
         "resume_callback_configured": bool(settings.resume_hmac_secret or settings.resume_keyring),
         "keyring_keys_count": len(settings.resume_keyring),
@@ -147,7 +221,11 @@ def get_topology() -> dict[str, Any]:
         "rrf_k": RRF_K,
         "schema_version": CURRENT_SCHEMA_VERSION,
         "graph_topology_version": GRAPH_TOPOLOGY_VERSION,
+        "v1_graph_topology_version": V1_GRAPH_TOPOLOGY_VERSION,
         "authority_policy_version": AUTHORITY_POLICY_VERSION,
+        "dual_control_threshold_cents": DUAL_CONTROL_THRESHOLD_CENTS,
+        "auth_mode": settings.auth_mode,
+        "oidc_configured": bool(settings.auth_mode == "oidc_hs256" and settings.jwt_secret),
         "require_resume_auth": settings.require_resume_auth,
         "resume_callback_configured": bool(settings.resume_hmac_secret or settings.resume_keyring),
         "keyring_keys_count": len(settings.resume_keyring),
@@ -267,16 +345,32 @@ def resume_thread(
     body: ResumeThreadRequest,
     request: Request,
     x_workspace_id: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict[str, Any]:
     ws = _resolve_workspace(x_workspace_id)
     tid = _validate_thread_id(thread_id)
-    if settings.require_resume_auth:
+    oidc_claims = _resolve_oidc_claims(authorization)
+    if settings.require_resume_auth and not oidc_claims:
         raise HTTPException(
             status_code=403,
             detail="Direct studio resume is disabled when GRAPHOPS_REQUIRE_RESUME_AUTH=true. Use /api/threads/{thread_id}/resume/callback with HMAC-SHA256 signing.",
         )
+
+    req_hash = _hash_idempotency_payload(tid, body.model_dump())
+    cached = _check_idempotency(ws, "resume", idempotency_key, req_hash)
+    if cached is not None:
+        return cached
+
+    eff_actor_id = oidc_claims["sub"] if oidc_claims else body.actor_id
+    eff_role = oidc_claims["role"] if oidc_claims else body.authority_role
+    eff_auth_method = (
+        "oidc_jwt"
+        if oidc_claims
+        else ("studio_role_selector" if body.authority_role else "legacy_unverified")
+    )
     try:
-        return engine.resume_thread_sync(
+        result = engine.resume_thread_sync(
             workspace_id=ws,
             thread_id=tid,
             decision=body.decision,
@@ -286,10 +380,10 @@ def resume_thread(
             expected_checkpoint_id=body.expected_checkpoint_id,
             client_ip=_client_ip(request),
             actor_type=body.actor_type or "human_user",
-            actor_id=body.actor_id,
-            authority_role=body.authority_role,
+            actor_id=eff_actor_id,
+            authority_role=eff_role,
             source_system=(body.source_system or "studio_ui").strip()[:40],
-            auth_method="studio_role_selector" if body.authority_role else "legacy_unverified",
+            auth_method=eff_auth_method,
             delegated_by=body.delegated_by or body.on_behalf_of,
         )
     except LookupError as exc:
@@ -300,6 +394,8 @@ def resume_thread(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _save_idempotency(ws, "resume", idempotency_key, req_hash, result)
+    return result
 
 
 @app.post("/api/threads/{thread_id}/resume/stream")
@@ -308,13 +404,23 @@ def resume_thread_stream(
     body: ResumeThreadRequest,
     request: Request,
     x_workspace_id: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
 ) -> StreamingResponse:
     ws = _resolve_workspace(x_workspace_id)
     tid = _validate_thread_id(thread_id)
+    oidc_claims = _resolve_oidc_claims(authorization)
     ip = _client_ip(request)
 
+    eff_actor_id = oidc_claims["sub"] if oidc_claims else body.actor_id
+    eff_role = oidc_claims["role"] if oidc_claims else body.authority_role
+    eff_auth_method = (
+        "oidc_jwt"
+        if oidc_claims
+        else ("studio_role_selector" if body.authority_role else "legacy_unverified")
+    )
+
     def event_iter() -> Iterator[str]:
-        if settings.require_resume_auth:
+        if settings.require_resume_auth and not oidc_claims:
             yield format_sse_event(
                 "error",
                 {
@@ -334,10 +440,10 @@ def resume_thread_stream(
                 expected_checkpoint_id=body.expected_checkpoint_id,
                 client_ip=ip,
                 actor_type=body.actor_type or "human_user",
-                actor_id=body.actor_id,
-                authority_role=body.authority_role,
+                actor_id=eff_actor_id,
+                authority_role=eff_role,
                 source_system=(body.source_system or "studio_ui").strip()[:40],
-                auth_method="studio_role_selector" if body.authority_role else "legacy_unverified",
+                auth_method=eff_auth_method,
                 delegated_by=body.delegated_by or body.on_behalf_of,
             ):
                 yield format_sse_event(item["event"], item["data"])
@@ -371,6 +477,7 @@ async def resume_thread_callback(
     x_graphops_key_id: str | None = Header(default=None, alias="X-GraphOps-Key-Id"),
     x_graphops_timestamp: str | None = Header(default=None, alias="X-GraphOps-Timestamp"),
     x_graphops_signature_256: str | None = Header(default=None, alias="X-GraphOps-Signature-256"),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict[str, Any]:
     ws = _resolve_workspace(x_workspace_id)
     tid = _validate_thread_id(thread_id)
@@ -419,8 +526,13 @@ async def resume_thread_callback(
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
+    req_hash = _hash_idempotency_payload(tid, body.model_dump())
+    cached = _check_idempotency(ws, "resume_callback", idempotency_key, req_hash)
+    if cached is not None:
+        return cached
+
     try:
-        return engine.resume_thread_sync(
+        result = engine.resume_thread_sync(
             workspace_id=ws,
             thread_id=tid,
             decision=body.decision,
@@ -444,6 +556,8 @@ async def resume_thread_callback(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _save_idempotency(ws, "resume_callback", idempotency_key, req_hash, result)
+    return result
 
 
 @app.post("/api/threads/{thread_id}/resume-token")
@@ -451,12 +565,14 @@ async def create_scoped_resume_token(
     thread_id: str,
     request: Request,
     x_workspace_id: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
     x_graphops_key_id: str | None = Header(default=None, alias="X-GraphOps-Key-Id"),
     x_graphops_timestamp: str | None = Header(default=None, alias="X-GraphOps-Timestamp"),
     x_graphops_signature_256: str | None = Header(default=None, alias="X-GraphOps-Signature-256"),
 ) -> dict[str, Any]:
     ws = _resolve_workspace(x_workspace_id)
     tid = _validate_thread_id(thread_id)
+    oidc_claims = _resolve_oidc_claims(authorization)
     raw_body = await request.body()
     try:
         parsed_json = json.loads(raw_body.decode("utf-8"))
@@ -479,7 +595,7 @@ async def create_scoped_resume_token(
                 ) from exc
         raise HTTPException(status_code=400, detail="Invalid JSON token request payload.") from exc
 
-    if settings.require_resume_auth:
+    if settings.require_resume_auth and not oidc_claims:
         raw_source = parsed_json.get("source_system") if isinstance(parsed_json, dict) else None
         ok, status_code, auth_err = verify_keyring_hmac(
             key_id=x_graphops_key_id,
@@ -514,7 +630,7 @@ async def create_scoped_resume_token(
         return engine.issue_thread_resume_token(
             workspace_id=ws,
             thread_id=tid,
-            authority_role=body.authority_role,
+            authority_role=oidc_claims["role"] if oidc_claims else body.authority_role,
             source_system=body.source_system,
             ttl_seconds=body.ttl_seconds,
             delegated_by=body.delegated_by or body.on_behalf_of,
@@ -533,6 +649,7 @@ def resume_thread_with_token(
     body: ScopedTokenResumeRequest,
     request: Request,
     x_workspace_id: str | None = Header(default=None),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict[str, Any]:
     ws = _resolve_workspace(x_workspace_id)
     tid = _validate_thread_id(thread_id)
@@ -543,8 +660,12 @@ def resume_thread_with_token(
             status_code=503,
             detail="Scoped token endpoint is not configured (set GRAPHOPS_RESUME_HMAC_SECRET).",
         )
+    req_hash = _hash_idempotency_payload(tid, body.model_dump())
+    cached = _check_idempotency(ws, "resume_token", idempotency_key, req_hash)
+    if cached is not None:
+        return cached
     try:
-        return engine.resume_with_scoped_token(
+        result = engine.resume_with_scoped_token(
             workspace_id=ws,
             thread_id=tid,
             token=body.token,
@@ -565,6 +686,8 @@ def resume_thread_with_token(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _save_idempotency(ws, "resume_token", idempotency_key, req_hash, result)
+    return result
 
 
 @app.post("/api/threads/{thread_id}/compensate")
@@ -572,18 +695,25 @@ def compensate_thread(
     thread_id: str,
     body: CompensateThreadRequest,
     x_workspace_id: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict[str, Any]:
     ws = _resolve_workspace(x_workspace_id)
     tid = _validate_thread_id(thread_id)
+    oidc_claims = _resolve_oidc_claims(authorization)
+    req_hash = _hash_idempotency_payload(tid, body.model_dump())
+    cached = _check_idempotency(ws, "compensate", idempotency_key, req_hash)
+    if cached is not None:
+        return cached
     try:
-        return engine.compensate_thread(
+        result = engine.compensate_thread(
             workspace_id=ws,
             thread_id=tid,
             reviewer_name=body.reviewer_name,
             reason=body.reason,
-            authority_role=body.authority_role,
+            authority_role=oidc_claims["role"] if oidc_claims else body.authority_role,
             actor_type=body.actor_type or "human_user",
-            actor_id=body.actor_id,
+            actor_id=oidc_claims["sub"] if oidc_claims else body.actor_id,
             source_system=(body.source_system or "studio_ui").strip()[:40],
             delegated_by=body.delegated_by or body.on_behalf_of,
         )
@@ -593,6 +723,55 @@ def compensate_thread(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _save_idempotency(ws, "compensate", idempotency_key, req_hash, result)
+    return result
+
+
+@app.post("/api/threads/{thread_id}/compact")
+def compact_thread(
+    thread_id: str,
+    x_workspace_id: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    ws = _resolve_workspace(x_workspace_id)
+    tid = _validate_thread_id(thread_id)
+    _resolve_oidc_claims(authorization)
+    try:
+        return engine.compact_thread(ws, tid)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/threads/{thread_id}/webhooks")
+def list_thread_webhooks(
+    thread_id: str,
+    x_workspace_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    ws = _resolve_workspace(x_workspace_id)
+    tid = _validate_thread_id(thread_id)
+    store.ensure_workspace(ws)
+    deliveries = store.list_webhook_deliveries(ws, tid)
+    return {"thread_id": tid, "deliveries": deliveries}
+
+
+@app.post("/api/webhooks/{delivery_id}/retry")
+def retry_webhook(
+    delivery_id: str,
+    x_workspace_id: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    ws = _resolve_workspace(x_workspace_id)
+    _resolve_oidc_claims(authorization)
+    if not THREAD_ID_RE.match(delivery_id):
+        raise HTTPException(status_code=400, detail="Invalid delivery_id format.")
+    try:
+        return {"delivery": engine.retry_webhook_delivery(ws, delivery_id)}
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -624,7 +803,7 @@ def fork_thread(
 @app.get("/api/threads/{thread_id}/export")
 def export_thread(
     thread_id: str,
-    format: str = Query(default="json", pattern="^(json|csv)$"),
+    format: str = Query(default="json", pattern="^(json|csv|signed_bundle)$"),
     x_workspace_id: str | None = Header(default=None),
 ) -> Response:
     ws = _resolve_workspace(x_workspace_id)
@@ -633,6 +812,19 @@ def export_thread(
         detail = engine.get_thread_detail(ws, tid)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    if format == "signed_bundle":
+        deliveries = store.list_webhook_deliveries(ws, tid)
+        bundle = build_signed_audit_bundle(
+            detail,
+            deliveries,
+            hmac_secret=settings.resume_hmac_secret,
+        )
+        return Response(
+            content=json.dumps(bundle, indent=2, default=str),
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="{tid}_signed_bundle.json"'},
+        )
 
     if format == "json":
         payload = json.dumps(detail, indent=2, default=str)
@@ -676,6 +868,15 @@ def export_thread(
             "hitl_consumed_jti",
             "compensated_from_cents",
             "compensation_reason",
+            "dual_control_required",
+            "approval_stage",
+            "first_approver_actor_id",
+            "first_approver_role",
+            "first_approved_amount_cents",
+            "first_approval_receipt_hash",
+            "second_approver_actor_id",
+            "second_approver_role",
+            "compacted_at",
         ]
     )
     for cp in detail["checkpoints"]:
@@ -712,6 +913,15 @@ def export_thread(
                 _csv_safe(s.get("hitl_consumed_jti") or ""),
                 _csv_safe("" if s.get("compensated_from_cents") is None else s.get("compensated_from_cents")),
                 _csv_safe(s.get("compensation_reason") or ""),
+                _csv_safe(bool(s.get("dual_control_required"))),
+                _csv_safe(s.get("approval_stage") or ""),
+                _csv_safe(s.get("first_approver_actor_id") or ""),
+                _csv_safe(s.get("first_approver_role") or ""),
+                _csv_safe("" if s.get("first_approved_amount_cents") is None else s.get("first_approved_amount_cents")),
+                _csv_safe(s.get("first_approval_receipt_hash") or ""),
+                _csv_safe(s.get("second_approver_actor_id") or ""),
+                _csv_safe(s.get("second_approver_role") or ""),
+                _csv_safe(s.get("compacted_at") or ""),
             ]
         )
     return Response(

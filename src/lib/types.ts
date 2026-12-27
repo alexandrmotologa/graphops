@@ -17,8 +17,15 @@ export type AuthorityRole =
 export type AuthMethod =
   | "hmac_sha256"
   | "scoped_token"
+  | "oidc_jwt"
   | "studio_role_selector"
   | "legacy_unverified";
+export type ApprovalStage =
+  | "none"
+  | "awaiting_first"
+  | "awaiting_second"
+  | "quorum_met"
+  | "rejected";
 export type TeamQueue =
   | "support_ops"
   | "operations_leads"
@@ -114,6 +121,13 @@ export interface InterruptPayload {
   required_authority_role?: AuthorityRole | null;
   sla_due_at?: string | null;
   escalation_target_team?: string | null;
+  dual_control_required?: boolean;
+  approval_stage?: ApprovalStage | null;
+  first_approver_actor_id?: string | null;
+  first_approver_role?: AuthorityRole | null;
+  first_approved_amount_cents?: number | null;
+  first_approved_at?: string | null;
+  first_approval_receipt_hash?: string | null;
 }
 
 export interface CheckpointView {
@@ -183,11 +197,38 @@ export interface HealthResponse {
   rrf_k: number;
   schema_version?: number;
   graph_topology_version?: string;
+  v1_graph_topology_version?: string;
   authority_policy_version?: string;
+  dual_control_threshold_cents?: number;
+  auth_mode?: "demo" | "oidc_hs256";
+  oidc_configured?: boolean;
   require_resume_auth?: boolean;
   resume_callback_configured?: boolean;
   keyring_keys_count?: number;
   scoped_tokens_configured?: boolean;
+}
+
+export interface WebhookDelivery {
+  delivery_id: string;
+  thread_id: string;
+  event_type: string;
+  target_url_redacted: string;
+  payload_json: Record<string, unknown>;
+  status: "pending" | "delivered" | "failed";
+  attempts: number;
+  http_status: number | null;
+  last_error: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CompactionResponse {
+  thread_id: string;
+  compacted_at: string;
+  kept_checkpoints: number;
+  removed_checkpoints: number;
+  reclaimed_bytes: number;
+  detail: ThreadDetailResponse;
 }
 
 export interface PolicyImpactRow {

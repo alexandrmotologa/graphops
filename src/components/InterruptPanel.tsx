@@ -53,8 +53,12 @@ export function InterruptPanel({
   onSubmitDecision,
 }: InterruptPanelProps) {
   const defaultDollars = ((interrupt.requested_amount_cents ?? 0) / 100).toFixed(2);
-  const initialRole: AuthorityRole = interrupt.required_authority_role ?? "ops_lead";
-  const [reviewerName, setReviewerName] = useState("Elena Vance");
+  const isStage2 = interrupt.approval_stage === "awaiting_second";
+  const initialRole: AuthorityRole = isStage2
+    ? "finance_controller"
+    : (interrupt.required_authority_role ?? "ops_lead");
+  const defaultStageName = isStage2 ? "Marcus Holloway" : "Elena Vance";
+  const [reviewerName, setReviewerName] = useState(defaultStageName);
   const [authorityRole, setAuthorityRole] = useState<AuthorityRole>(initialRole);
   const [sourceSystem, setSourceSystem] = useState<string>("studio_ui");
   const [reviewerNote, setReviewerNote] = useState("");
@@ -68,13 +72,31 @@ export function InterruptPanel({
   const [copiedToken, setCopiedToken] = useState(false);
 
   useEffect(() => {
-    setAuthorityRole(interrupt.required_authority_role ?? "ops_lead");
+    const stage2 = interrupt.approval_stage === "awaiting_second";
+    setAuthorityRole(
+      stage2 ? "finance_controller" : (interrupt.required_authority_role ?? "ops_lead")
+    );
+    if (stage2) {
+      setReviewerName((prev) => {
+        const firstId = String(interrupt.first_approver_actor_id ?? "").toLowerCase();
+        if (!prev || firstId.includes(prev.trim().toLowerCase().replace(/\s+/g, "_"))) {
+          return "Marcus Holloway";
+        }
+        return prev;
+      });
+    }
     setModifiedDollars(((interrupt.requested_amount_cents ?? 0) / 100).toFixed(2));
     setError(null);
     setScopedToken(null);
     setTokenError(null);
     setCopiedToken(false);
-  }, [checkpointId, interrupt.required_authority_role, interrupt.requested_amount_cents]);
+  }, [
+    checkpointId,
+    interrupt.approval_stage,
+    interrupt.first_approver_actor_id,
+    interrupt.required_authority_role,
+    interrupt.requested_amount_cents,
+  ]);
 
   async function handleIssueScopedToken() {
     if (!interrupt.thread_id) return;
@@ -114,8 +136,25 @@ export function InterruptPanel({
     typeof interrupt.requested_amount_cents === "number" &&
     interrupt.requested_amount_cents > orderTotalCents;
 
-  const requiredRole: AuthorityRole = interrupt.required_authority_role ?? "support_l2";
+  const requiredRole: AuthorityRole = isStage2
+    ? "finance_controller"
+    : (interrupt.required_authority_role ?? "support_l2");
   const willDenyRole = ROLE_RANK[authorityRole] < ROLE_RANK[requiredRole];
+  const candidateActorId = `${authorityRole}:${reviewerName.trim().toLowerCase().replace(/\s+/g, "_")}`;
+  const isDuplicateFourEyes =
+    isStage2 &&
+    Boolean(interrupt.first_approver_actor_id) &&
+    candidateActorId.toLowerCase() === String(interrupt.first_approver_actor_id).toLowerCase();
+  const stage1CapCents =
+    typeof interrupt.first_approved_amount_cents === "number"
+      ? interrupt.first_approved_amount_cents
+      : null;
+  const parsedModCents = Math.round(Number(modifiedDollars || "0") * 100);
+  const exceedsStage1Cap =
+    isStage2 &&
+    stage1CapCents !== null &&
+    Number.isFinite(parsedModCents) &&
+    parsedModCents > stage1CapCents;
 
   const slaRemainingSeconds = interrupt.sla_due_at
     ? Math.floor((new Date(interrupt.sla_due_at).getTime() - Date.now()) / 1000)
@@ -172,10 +211,16 @@ export function InterruptPanel({
           <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[#f59e0b]" aria-hidden="true" />
           <div>
             <h3 className="font-display text-base font-semibold text-[#f8fafc]">
-              Execution Paused at interrupt() Gate
+              {isStage2
+                ? "Second Sign-Off (4-Eyes Quorum Required)"
+                : interrupt.dual_control_required
+                  ? "First Sign-Off at interrupt() Gate 1"
+                  : "Execution Paused at interrupt() Gate"}
             </h3>
             <p className="text-xs text-[#fde68a]">
-              Thread halted in PostgreSQL checkpoint{" "}
+              {isStage2
+                ? "Stage 1 cleared. A distinct Finance Controller must approve checkpoint "
+                : "Thread halted in persisted checkpoint "}
               <span className="font-mono-tech">
                 {checkpointId ? checkpointId.slice(-10) : "head"}
               </span>{" "}
@@ -202,6 +247,11 @@ export function InterruptPanel({
               Requires: {humanizeLabel(interrupt.required_authority_role)}
             </span>
           )}
+          {interrupt.dual_control_required && (
+            <span className="nowrap-control inline-flex items-center gap-1 rounded border border-[#f59e0b]/55 bg-[#f59e0b]/20 px-2 py-0.5 font-medium text-[#fef3c7]">
+              4-Eyes {isStage2 ? "Stage 2/2" : "Stage 1/2"}
+            </span>
+          )}
           {interrupt.sla_due_at && (
             <span
               title={formatRelativeTime(interrupt.sla_due_at)}
@@ -216,6 +266,37 @@ export function InterruptPanel({
             </span>
           )}
         </div>
+      )}
+
+      {isStage2 && interrupt.first_approver_actor_id && (
+        <div className="mb-3 rounded-md border border-[#06b6d4]/40 bg-[#0b1120]/85 px-2.5 py-2 text-xs text-[#a5f3fc]">
+          Stage-1 signed by{" "}
+          <span className="font-mono-tech font-semibold text-[#f8fafc]">
+            {interrupt.first_approver_actor_id}
+          </span>
+          {interrupt.first_approver_role ? ` (${humanizeLabel(interrupt.first_approver_role)})` : ""}
+          {stage1CapCents !== null ? ` capped at ${formatCents(stage1CapCents)}.` : "."}
+        </div>
+      )}
+
+      {isDuplicateFourEyes && (
+        <p
+          role="status"
+          className="mb-3 rounded-md border border-[#f43f5e]/50 bg-[#2b121b]/80 px-2.5 py-2 text-xs text-[#fecdd3]"
+        >
+          4-Eyes guard: actor ID <span className="font-mono-tech">{candidateActorId}</span> matches
+          the stage-1 approver. Submitting will test the backend HTTP 403 block.
+        </p>
+      )}
+
+      {exceedsStage1Cap && (
+        <p
+          role="status"
+          className="mb-3 rounded-md border border-[#f43f5e]/50 bg-[#2b121b]/80 px-2.5 py-2 text-xs text-[#fecdd3]"
+        >
+          Stage-2 cap guard: modified amount exceeds the stage-1 approved cap of{" "}
+          {formatCents(stage1CapCents)}. Submitting will return HTTP 400.
+        </p>
       )}
 
       {isOverpayment && (

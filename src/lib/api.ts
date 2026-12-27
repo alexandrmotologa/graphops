@@ -1,6 +1,7 @@
 import type {
   ActorType,
   AuthorityRole,
+  CompactionResponse,
   HealthResponse,
   HitlDecision,
   OrderRecord,
@@ -12,6 +13,7 @@ import type {
   SseEvent,
   ThreadDetailResponse,
   ThreadSummary,
+  WebhookDelivery,
 } from "./types";
 
 const WORKSPACE_STORAGE_KEY = "graphops_workspace_id";
@@ -102,7 +104,10 @@ export async function forkThread(
   return res.json();
 }
 
-export async function downloadThreadExport(threadId: string, format: "json" | "csv"): Promise<void> {
+export async function downloadThreadExport(
+  threadId: string,
+  format: "json" | "csv" | "signed_bundle"
+): Promise<void> {
   const res = await fetch(
     `/api/threads/${encodeURIComponent(threadId)}/export?format=${format}`,
     { headers: buildHeaders() }
@@ -112,7 +117,10 @@ export async function downloadThreadExport(threadId: string, format: "json" | "c
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `${threadId}_audit.${format}`;
+  a.download =
+    format === "signed_bundle"
+      ? `${threadId}_signed_bundle.json`
+      : `${threadId}_audit.${format}`;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -349,4 +357,33 @@ export async function resumeWithScopedToken(
   });
   if (!res.ok) throw new Error(await parseError(res));
   return res.json();
+}
+
+export async function compactThread(threadId: string): Promise<CompactionResponse> {
+  const res = await fetch(`/api/threads/${encodeURIComponent(threadId)}/compact`, {
+    method: "POST",
+    headers: buildHeaders(),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return res.json();
+}
+
+export async function fetchThreadWebhooks(threadId: string): Promise<WebhookDelivery[]> {
+  const res = await fetch(`/api/threads/${encodeURIComponent(threadId)}/webhooks`, {
+    headers: buildHeaders(),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  const data = await res.json();
+  return data.deliveries ?? [];
+}
+
+export async function retryWebhookDelivery(deliveryId: string): Promise<WebhookDelivery> {
+  const res = await fetch(`/api/webhooks/${encodeURIComponent(deliveryId)}/retry`, {
+    method: "POST",
+    headers: buildHeaders(),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  const data = await res.json();
+  return data.delivery;
 }

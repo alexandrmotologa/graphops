@@ -183,6 +183,18 @@ SEED_ORDERS: list[OrderRecord] = [
         region="EU-NORTH",
         is_seeded=True,
     ),
+    OrderRecord(
+        order_id="ORD-9920",
+        customer_name="Meridian Cloud Systems",
+        customer_tier="enterprise",
+        total_cents=125_000,
+        delivered_days_ago=6,
+        status="delivered",
+        prior_refunds_90d=0,
+        sku_summary="Enterprise Telemetry Hardware & Support SLA Package",
+        region="US-WEST",
+        is_seeded=True,
+    ),
 ]
 
 SCENARIO_PRESETS: list[ScenarioPreset] = [
@@ -238,10 +250,22 @@ SCENARIO_PRESETS: list[ScenarioPreset] = [
         badge="SLA Escalation",
         order_id="ORD-6509",
         requested_amount_cents=12_500,
-        expected_path="supervisor -> triage -> policy_rag -> tool_lookup -> action_guard -> hitl_pause",
+        expected_path="supervisor -> triage -> policy_rag -> tool_lookup -> [parallel x3] -> risk_aggregator -> action_guard -> hitl_pause -> second_hitl_pause",
         message=(
             "Under SLA-P1-CREDIT, Northstar Logistics requests a $125.00 billing dispute credit "
             "for order #ORD-6509 after yesterday's P1 outage."
+        ),
+    ),
+    ScenarioPreset(
+        key="high_value_dual_control",
+        label="Dual Control ($1,250)",
+        badge="4-Eyes Quorum",
+        order_id="ORD-9920",
+        requested_amount_cents=125_000,
+        expected_path="supervisor -> triage -> policy_rag -> tool_lookup -> [parallel x3] -> risk_aggregator -> action_guard -> hitl_pause -> second_hitl_pause",
+        message=(
+            "Order #ORD-9920 hardware bundle failed inspection on day 6. Requesting a $1,250.00 "
+            "enterprise refund requiring two-stage dual-control approval."
         ),
     ),
 ]

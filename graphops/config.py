@@ -23,8 +23,9 @@ ORDER_ID_RE = re.compile(r"\bORD-\d{3,8}\b", re.IGNORECASE)
 
 # Financial and execution safety limits (integer cents only)
 AUTO_APPROVAL_LIMIT_CENTS = 5_000
+DUAL_CONTROL_THRESHOLD_CENTS = 100_000
 MAX_PAYOUT_CEILING_CENTS = 500_000
-MAX_GRAPH_STEPS = 12
+MAX_GRAPH_STEPS = 18
 RRF_K = 60
 
 # Input bounds
@@ -76,6 +77,10 @@ class Settings:
     resume_timestamp_skew_sec: int = 300
     resume_keyring: dict[str, dict[str, str]] = field(default_factory=dict)
     enable_demo_scoped_tokens: bool = False
+    auth_mode: str = "demo"
+    jwt_secret: str = ""
+    jwt_issuer: str = ""
+    jwt_audience: str = ""
 
     @property
     def use_supabase(self) -> bool:
@@ -160,6 +165,14 @@ def load_settings() -> Settings:
         .strip()
         .lower()
         in {"1", "true", "yes", "on"},
+        auth_mode=(
+            "oidc_hs256"
+            if os.getenv("GRAPHOPS_AUTH_MODE", "demo").strip().lower() == "oidc_hs256"
+            else "demo"
+        ),
+        jwt_secret=os.getenv("GRAPHOPS_JWT_SECRET", "").strip(),
+        jwt_issuer=os.getenv("GRAPHOPS_JWT_ISSUER", "").strip(),
+        jwt_audience=os.getenv("GRAPHOPS_JWT_AUDIENCE", "").strip(),
     )
 
 

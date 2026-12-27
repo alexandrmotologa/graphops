@@ -6,10 +6,30 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import re
 import socket
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 import httpx
+
+
+def redact_webhook_url(url: str) -> str:
+    """Strip credentials, query parameters, and fragments before persisting webhook target URLs."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+        return urlunparse((parsed.scheme, f"{host}{port}", parsed.path, "", "", ""))
+    except Exception:
+        return raw.split("?", 1)[0].split("#", 1)[0]
+
+
+def parse_http_status(detail: str) -> int | None:
+    match = re.search(r"\bHTTP\s+(\d{3})\b", str(detail or ""))
+    return int(match.group(1)) if match else None
 
 
 def _is_forbidden_ip(ip_text: str) -> bool:

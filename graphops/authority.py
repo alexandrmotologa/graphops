@@ -11,7 +11,11 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from graphops.config import MAX_PAYOUT_CEILING_CENTS, format_cents
+from graphops.config import (
+    DUAL_CONTROL_THRESHOLD_CENTS,
+    MAX_PAYOUT_CEILING_CENTS,
+    format_cents,
+)
 from graphops.state import (
     ActorType,
     AuthorityRoleType,
@@ -21,8 +25,8 @@ from graphops.state import (
     TeamQueueType,
 )
 
-CURRENT_SCHEMA_VERSION = 5
-AUTHORITY_POLICY_VERSION = "auth-policy-2026-12-v1"
+CURRENT_SCHEMA_VERSION = 6
+AUTHORITY_POLICY_VERSION = "auth-policy-2026-12-v2"
 
 AUTHORITY_RANK: dict[AuthorityRoleType, int] = {
     "external_agent": 1,
@@ -65,7 +69,41 @@ _LATEST_OPTIONAL_DEFAULTS: dict[str, Any] = {
     "compensation_reason": None,
     "compensated_by": None,
     "compensated_at": None,
+    "parallel_findings": [],
+    "dual_control_required": False,
+    "approval_stage": "none",
+    "first_approver_actor_id": None,
+    "first_approver_role": None,
+    "first_approved_amount_cents": None,
+    "first_approved_at": None,
+    "first_approval_receipt_hash": None,
+    "second_approver_actor_id": None,
+    "second_approver_role": None,
+    "second_approved_at": None,
+    "compacted_at": None,
+    "compacted_removed_count": None,
+    "compacted_reclaimed_bytes": None,
 }
+
+
+def requires_dual_control(
+    *,
+    effective_tier: str | None,
+    order_status: str | None,
+    requested_amount_cents: int,
+    intent: IntentType | str,
+) -> bool:
+    """Return True when a claim requires 2-stage 4-Eyes quorum approval."""
+    tier = (effective_tier or "standard").lower()
+    status = (order_status or "").lower()
+    amount = int(requested_amount_cents or 0)
+    if amount >= DUAL_CONTROL_THRESHOLD_CENTS:
+        return True
+    if tier == "enterprise" and status == "disputed":
+        return True
+    if intent == "escalation" and amount >= 50_000:
+        return True
+    return False
 
 
 def resolve_pause_routing(
@@ -490,5 +528,120 @@ def upcast_checkpoint_state(state: dict[str, Any] | None) -> dict[str, Any]:
         normalized["schema_version"] = 1
     for key, default_val in _LATEST_OPTIONAL_DEFAULTS.items():
         if key not in normalized:
-            normalized[key] = default_val
+            normalized[key] = list(default_val) if isinstance(default_val, list) else default_val
     return normalized
+
+
+def sign_hs256_jwt(claims: dict[str, Any], secret: str) -> str:
+    """Create a standard HS256 JWT (header.payload.signature) using stdlib only."""
+    header = {"alg": "HS256", "typ": "JWT"}
+    h_b64 = _b64url_encode(json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    p_b64 = _b64url_encode(json.dumps(claims, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
+    sig = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    return f"{h_b64}.{p_b64}.{_b64url_encode(sig)}"
+
+
+def verify_oidc_hs256_jwt(
+    token: str | None,
+    *,
+    secret: str,
+    issuer: str = "",
+    audience: str = "",
+    now_ts: int | None = None,
+) -> tuple[bool, int, dict[str, Any] | None, str | None]:
+    """Verify an HS256 Bearer JWT and extract verified sub and authority role claims."""
+    if not secret:
+        return False, 503, None, "OIDC JWT mode is enabled but GRAPHOPS_JWT_SECRET is unset."
+    if not token:
+        return False, 401, None, "Missing Authorization Bearer JWT."
+    parts = token.strip().split(".")
+    if len(parts) != 3:
+        return False, 401, None, "Malformed JWT format."
+    h_b64, p_b64, sig_b64 = parts
+    try:
+        header = json.loads(_b64url_decode(h_b64).decode("utf-8"))
+    except Exception:
+        return False, 401, None, "Invalid JWT header encoding."
+    if not isinstance(header, dict) or header.get("alg") != "HS256":
+        return False, 401, None, "Unsupported JWT algorithm; HS256 is required."
+
+    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
+    expected_sig = _b64url_encode(
+        hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    )
+    if not hmac.compare_digest(expected_sig, sig_b64):
+        return False, 401, None, "Invalid JWT signature."
+
+    try:
+        claims = json.loads(_b64url_decode(p_b64).decode("utf-8"))
+    except Exception:
+        return False, 401, None, "Invalid JWT payload encoding."
+    if not isinstance(claims, dict):
+        return False, 401, None, "Invalid JWT claims object."
+
+    now = int(time.time()) if now_ts is None else int(now_ts)
+    exp = claims.get("exp")
+    nbf = claims.get("nbf")
+    try:
+        exp_val = None if exp is None else int(exp)
+        nbf_val = None if nbf is None else int(nbf)
+    except (TypeError, ValueError):
+        return False, 401, None, "Malformed JWT numeric claim."
+    if exp_val is None or exp_val < now:
+        return False, 401, None, "JWT has expired."
+    if nbf_val is not None and nbf_val > now:
+        return False, 401, None, "JWT is not yet valid (nbf)."
+    if issuer and claims.get("iss") != issuer:
+        return False, 401, None, "JWT issuer mismatch."
+    if audience:
+        aud_claim = claims.get("aud")
+        aud_ok = (aud_claim == audience) or (
+            isinstance(aud_claim, list) and audience in aud_claim
+        )
+        if not aud_ok:
+            return False, 401, None, "JWT audience mismatch."
+
+    sub = str(claims.get("sub") or "").strip()
+    role = str(claims.get("role") or "").strip()
+    if not sub:
+        return False, 401, None, "JWT missing required 'sub' claim."
+    if role not in AUTHORITY_RANK:
+        return False, 403, None, f"JWT role '{role}' is not recognized."
+
+    return True, 200, {**claims, "sub": sub, "role": role}, None
+
+
+def build_signed_audit_bundle(
+    detail: dict[str, Any],
+    webhook_deliveries: list[dict[str, Any]],
+    *,
+    hmac_secret: str = "",
+) -> dict[str, Any]:
+    """Construct a deterministic SHA-256 checksummed compliance audit bundle."""
+    bundle_body: dict[str, Any] = {
+        "bundle_version": "2.0",
+        "generated_at": datetime.now(UTC).isoformat(),
+        "thread": detail.get("thread"),
+        "latest_state": detail.get("latest_state"),
+        "checkpoints": detail.get("checkpoints") or [],
+        "webhook_deliveries": webhook_deliveries,
+    }
+    canonical = json.dumps(bundle_body, sort_keys=True, separators=(",", ":"), default=str).encode(
+        "utf-8"
+    )
+    bundle_sha256 = hashlib.sha256(canonical).hexdigest()
+    if hmac_secret:
+        signature = hmac.new(
+            hmac_secret.encode("utf-8"), bundle_sha256.encode("ascii"), hashlib.sha256
+        ).hexdigest()
+        sig_alg = "HMAC-SHA256"
+    else:
+        signature = bundle_sha256
+        sig_alg = "SHA256-UNKEYED-DEMO"
+    return {
+        **bundle_body,
+        "bundle_sha256": bundle_sha256,
+        "signature_alg": sig_alg,
+        "signature": signature,
+    }
